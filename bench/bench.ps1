@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Inertial', 'Chrome', 'Edge')][string[]]$Targets = @('Inertial', 'Chrome', 'Edge'),
-    [ValidateRange(1, 150)][int[]]$Tabs = @(10, 50, 150),
+    [ValidatePattern('^(All|[1-9][0-9]*)$')][string[]]$Tabs = @('10', '50', '150'),
+    [string]$UrlFile = (Join-Path $PSScriptRoot 'urls.txt'),
     [ValidateRange(1, 100)][int]$StartRuns = 3,
     [ValidateRange(0, 86400)][double]$SettleSeconds,
     [ValidateRange(1, 86400)][double]$IdleSeconds = 60,
@@ -17,20 +18,30 @@ $ErrorActionPreference = 'Stop'
 $customSettle = $PSBoundParameters.ContainsKey('SettleSeconds')
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 $utf8 = New-Object Text.UTF8Encoding($false)
-$urlsPath = Join-Path $PSScriptRoot 'urls.txt'
-$urls = @(Get-Content -LiteralPath $urlsPath)
-if ($urls.Count -ne 150 -or @($urls | Select-Object -Unique).Count -ne 150) {
-    throw 'urls.txt must contain exactly 150 distinct URLs.'
-}
+$urlsPath = (Resolve-Path -LiteralPath $UrlFile).ProviderPath
+$defaultUrls = $urlsPath -eq (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'urls.txt')).ProviderPath
+$urls = @(Get-Content -LiteralPath $urlsPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+$schemes = if ($defaultUrls) { @('https') } else { @('https', 'http') }
 foreach ($url in $urls) {
     $parsed = $null
-    if ($url -ne $url.Trim() -or -not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$parsed) -or $parsed.Scheme -ne 'https' -or -not $parsed.Host) {
-        throw "Invalid HTTPS URL: $url"
+    if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$parsed) -or $schemes -notcontains $parsed.Scheme -or -not $parsed.Host) {
+        throw "Invalid $($schemes -join '/') URL in URL file: $url"
     }
 }
-if (@($urls | Group-Object { ([Uri]$_).Host } | Where-Object Count -gt 15).Count) {
-    throw 'urls.txt must have at most 15 URLs per host.'
+if ($defaultUrls) {
+    if ($urls.Count -ne 150 -or @($urls | Select-Object -Unique).Count -ne 150) {
+        throw 'urls.txt must contain exactly 150 distinct URLs.'
+    }
+    if (@($urls | Group-Object { ([Uri]$_).Host } | Where-Object Count -gt 15).Count) {
+        throw 'urls.txt must have at most 15 URLs per host.'
+    }
 }
+if (-not $urls.Count) { throw 'URL file contains no URLs.' }
+$tabCounts = @($Tabs | ForEach-Object { if ($_ -eq 'All') { $urls.Count } else { [int]$_ } } | Select-Object -Unique)
+foreach ($count in $tabCounts) {
+    if ($count -gt $urls.Count) { throw "-Tabs $count exceeds the $($urls.Count) URLs in the URL file; use -Tabs All." }
+}
+$urlSource = if ($defaultUrls) { 'bench/urls.txt' } else { "private URL file ($($urls.Count) URLs, $(@($urls | ForEach-Object { ([Uri]$_).Host } | Select-Object -Unique).Count) hosts)" }
 
 if (-not ('InertialBench.Native' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -479,8 +490,8 @@ $header = @(
     '', "## Benchmark $($date.ToString('yyyy-MM-dd HH:mm:ss zzz'))", '',
     "Machine: $env:COMPUTERNAME; CPU: $cpuName; logical cores: $logicalCores; RAM: $(($ramBytes / 1GB).ToString('F2', $invariant)) GiB; OS: $osName, build $osBuild.", '',
     "Versions: $($versions -join '; '). CLI: $InertialCli.", '',
-    "Parameters: Targets=$($Targets -join ','); Tabs=$($Tabs -join ','); StartRuns=$StartRuns; SettleSeconds=$settleDescription; IdleSeconds=$IdleSeconds; SleepSettleSeconds=$SleepSettleSeconds; DryRun=$DryRun; PowerShell=$($PSVersionTable.PSVersion).", '',
-    "URLs SHA256: $((Get-FileHash -LiteralPath $urlsPath -Algorithm SHA256).Hash). Initial context: $([InertialBench.Native]::Context()).", '',
+    "Parameters: Targets=$($Targets -join ','); Tabs=$($tabCounts -join ','); StartRuns=$StartRuns; SettleSeconds=$settleDescription; IdleSeconds=$IdleSeconds; SleepSettleSeconds=$SleepSettleSeconds; DryRun=$DryRun; PowerShell=$($PSVersionTable.PSVersion).", '',
+    "URLs: $urlSource, SHA256 $((Get-FileHash -LiteralPath $urlsPath -Algorithm SHA256).Hash). Initial context: $([InertialBench.Native]::Context()).", '',
     'Fresh-profile cold start measures the first visible, nonzero-size, ownerless window; it does not verify painted content or flush OS disk caches. No URLs are passed for cold start; Inertial uses its default one-tab session. Window polling uses a native descendant snapshot about every 10 ms. Steady-state trees are recursively re-enumerated through Win32_Process.ParentProcessId at both measurement endpoints. Memory is sampled at the end; summed working set double-counts shared pages. CPU is normalized to all logical cores and includes only PIDs with the same creation time at both endpoints. GPU uses one PDH Get-Counter call per measurement; unavailable counters are n/a. MB means MiB. Site availability and browser background throttling can affect results. Inertial sleep policy may do little on AC at low memory pressure.', '',
     '| Browser | Case | Cold start ms | Processes | Working set MB | Private MB | CPU % avg | GPU dedicated MB | GPU shared MB | Notes |',
     '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |'
@@ -501,7 +512,7 @@ foreach ($name in $Targets) {
     }
     if ($DryRun) {
         Add-Row $name 'cold start' $null $null "dry run: $StartRuns launches planned; no browser launched"
-        foreach ($count in $Tabs) {
+        foreach ($count in $tabCounts) {
             $settle = if ($customSettle) { $SettleSeconds } else { 30 + $count / 2.0 }
             Add-Row $name "$count tabs" $null $null "dry run: settle=$($settle)s; idle=$($IdleSeconds)s; no browser launched"
             if ($name -eq 'Inertial') { Add-Row $name "$count tabs + sleep settle" $null $null "dry run: extra settle=$($SleepSettleSeconds)s then idle=$($IdleSeconds)s; CLI available=$([bool]$InertialCli)" }
@@ -533,7 +544,7 @@ foreach ($name in $Targets) {
         Add-Row $name 'steady state unavailable' $null $null 'CLI not found: supply -InertialCli or the sibling inertial.exe; cold start completed independently.'
         continue
     }
-    foreach ($count in $Tabs) {
+    foreach ($count in $tabCounts) {
         $launch = $null
         $case = "$count tabs"
         try {

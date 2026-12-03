@@ -921,8 +921,7 @@ impl Policy {
             }
 
             let protected = now < protect_until && !heavy;
-            let pin_protected = (t.pinned || t.essential) && !heavy;
-            let wants_discard = if !protected && !pin_protected && t.idle_secs >= min_discard_idle {
+            let wants_discard = if !protected && t.idle_secs >= min_discard_idle {
                 let need_hcount = t.visits_7d == 0
                     && t.avg_return_gap_secs.is_none()
                     && history
@@ -1250,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_and_essential_get_bonus_but_discard_under_heavy_pressure() {
+    fn pinned_and_essential_get_bonus_not_a_shield() {
         for pin in [
             |t: &mut TabSignals| t.pinned = true,
             |t: &mut TabSignals| t.essential = true,
@@ -1261,7 +1260,7 @@ mod tests {
             assert!(one(t.clone(), sys(40)).is_empty());
             t.idle_secs = 1_000_000;
             t.avg_return_gap_secs = None;
-            assert_eq!(one(t.clone(), sys(50)), vec![Action::Freeze("x".into())]);
+            assert_eq!(one(t.clone(), sys(50)), vec![Action::Discard("x".into())]);
             assert_eq!(one(t, sys(95)), vec![Action::Discard("x".into())]);
         }
     }

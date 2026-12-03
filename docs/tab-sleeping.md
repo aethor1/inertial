@@ -41,7 +41,7 @@ Tabs matching any of the following conditions never leave `Live`:
 
 - **Memory and power pressure**: thresholds tighten as `mem_load_pct` climbs (becoming aggressive above **80%**), tighten when running **on battery**, and tighten much further in **Windows battery saver**.
 - **Inactive workspaces**: tabs in workspaces other than the active workspace sleep sooner than tabs in the active workspace.
-- **Pinned and essential tabs**: receive a strong score bonus so they resist sleeping longer, but they are **not** exempt from discard under heavy memory pressure.
+- **Pinned and essential tabs**: receive a strong score bonus (8x keep value) so they resist sleeping longer, but they are **not** exempt from discard: one you have not used for many hours (for example overnight) is discarded like any other tab, and under heavy memory pressure sooner.
 
 ## Hysteresis, Prewarming & Discard Budget
 
