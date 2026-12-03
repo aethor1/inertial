@@ -58,8 +58,10 @@ jobs:
   smoke:
     runs-on: windows-latest
     outputs:
-      fresh_ms: ${{ steps.smoke.outputs.fresh_ms }}
-      restore_ms: ${{ steps.smoke.outputs.restore_ms }}
+      first_fresh_ms: ${{ steps.smoke.outputs.fresh1_ms }}
+      first_restore_ms: ${{ steps.smoke.outputs.restore1_ms }}
+      fresh_ms: ${{ steps.smoke.outputs.fresh2_ms }}
+      restore_ms: ${{ steps.smoke.outputs.restore2_ms }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -82,28 +84,28 @@ jobs:
           }
       - name: Release build
         run: cargo build --release -p inertial -p inertial-cli --locked
-      - name: List CEF dirs
-        run: |
-          Get-ChildItem target\release\build -Directory | Where-Object Name -like 'cef*' | ForEach-Object { $_.FullName; Get-ChildItem $_.FullName | Select-Object -ExpandProperty Name }
-          Get-ChildItem $env:CEF_PATH | Select-Object -First 40 -ExpandProperty Name
       - name: Package
         run: pwsh scripts/package.ps1 -SkipBuild
       - name: Smoke
         id: smoke
         run: |
-          $dir = "$env:RUNNER_TEMP\smoke-profile"
-          pwsh -File scripts/smoke.ps1 -ProfileDir $dir -Keep 2>&1 | Tee-Object -FilePath smoke.txt
-          $code = $LASTEXITCODE
-          $text = Get-Content -Raw smoke.txt
-          $fresh = [regex]::Match($text, 'cold start \(fresh profile\)\s+PASS\s+wall (\d+) ms').Groups[1].Value
-          $restore = [regex]::Match($text, 'cold start \(restore\)\s+PASS\s+wall (\d+) ms').Groups[1].Value
-          "fresh_ms=$fresh" >> $env:GITHUB_OUTPUT
-          "restore_ms=$restore" >> $env:GITHUB_OUTPUT
+          $code = 0
+          $summary = @('## Smoke', '', 'Run 1 is the first launch of the freshly packaged binary; run 2 repeats with a warm binary and another fresh profile.', '')
           New-Item -ItemType Directory -Force smoke-out | Out-Null
-          Copy-Item smoke.txt smoke-out/
-          Get-ChildItem $dir -File -Include *.log, *.txt -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "$dir\profile\*" } | Copy-Item -Destination smoke-out/
-          $boot = Get-ChildItem smoke-out -Filter *.log | Get-Content | Select-String '^(boot|ready)'
-          @('## Smoke', '', "Cold start: fresh profile **$fresh ms**, restore **$restore ms**", '', '```', $text.Trim(), '', ($boot -join "`n"), '```') -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($run in 1, 2) {
+            $dir = "$env:RUNNER_TEMP\smoke-$run"
+            pwsh -File scripts/smoke.ps1 -ProfileDir $dir -Keep 2>&1 | Tee-Object -FilePath "smoke-out/smoke-$run.txt"
+            if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+            $text = Get-Content -Raw "smoke-out/smoke-$run.txt"
+            $fresh = [regex]::Match($text, 'cold start \(fresh profile\)\s+PASS\s+wall (\d+) ms').Groups[1].Value
+            $restore = [regex]::Match($text, 'cold start \(restore\)\s+PASS\s+wall (\d+) ms').Groups[1].Value
+            "fresh${run}_ms=$fresh" >> $env:GITHUB_OUTPUT
+            "restore${run}_ms=$restore" >> $env:GITHUB_OUTPUT
+            Get-ChildItem $dir -File | Where-Object { $_.Extension -in '.log', '.txt' } | ForEach-Object { Copy-Item $_.FullName "smoke-out/run$run-$($_.Name)" }
+            $boot = Get-ChildItem smoke-out -Filter "run$run-*.log" | Get-Content | Select-String '^(boot|ready)'
+            $summary += @("### Run $run: fresh profile **$fresh ms**, restore **$restore ms**", '', '```', $text.Trim(), '', ($boot -join "`n"), '```', '')
+          }
+          $summary -join "`n" >> $env:GITHUB_STEP_SUMMARY
           exit $code
       - name: Window controls
         if: always() && steps.smoke.outcome != 'skipped'

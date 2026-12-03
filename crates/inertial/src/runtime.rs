@@ -2953,6 +2953,7 @@ wrap_request_handler! {
 }
 
 pub fn run() -> Result<(), String> {
+    let entry_ms = platform::process_age_ms();
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = cef::args::Args::new();
     let renderer = Renderer::new(RendererSideRouter::new(MessageRouterConfig::default()));
@@ -2966,6 +2967,7 @@ pub fn run() -> Result<(), String> {
     if exit >= 0 {
         std::process::exit(exit);
     }
+    let browser_ms = platform::process_age_ms();
     let launch_urls = launch::parse_args(std::env::args_os().skip(1));
     let Some(_instance) = platform::SingleInstance::acquire()? else {
         if launch::forward(&launch_urls).is_err() {
@@ -2990,7 +2992,10 @@ pub fn run() -> Result<(), String> {
     *extensions.lock().unwrap() = load_paths;
     log_line(
         &data,
-        &format!("boot pre-init {}", platform::process_age_ms()),
+        &format!(
+            "boot entry {entry_ms} browser {browser_ms} pre-init {}",
+            platform::process_age_ms()
+        ),
     );
     CORE.with(|cell| *cell.borrow_mut() = Some(Core::new(model, data.clone())));
     let profile = CefString::from(data.join("profile").to_string_lossy().as_ref());
