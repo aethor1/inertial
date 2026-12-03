@@ -567,6 +567,7 @@ version = "0.1.0"
 dependencies = [
  "cef",
  "inertial-cli",
+ "inertial-import",
  "inertial-sleep",
  "inertial-taskmgr",
  "serde",

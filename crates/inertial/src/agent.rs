@@ -44,6 +44,10 @@ impl Credentials {
         Self::with_config(inertial_cli::Config::from_env()?)
     }
 
+    pub fn pipe_name(&self) -> &str {
+        &self.config.pipe
+    }
+
     fn with_config(config: inertial_cli::Config) -> Result<Self, String> {
         let mut bytes = [0u8; 32];
         if unsafe {
