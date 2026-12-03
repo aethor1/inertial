@@ -1,17 +1,44 @@
 use serde_json::{json, Value};
-use std::{env, ffi::OsStr, os::windows::ffi::OsStrExt, path::PathBuf, ptr};
+use std::{
+    env,
+    ffi::OsStr,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::PathBuf,
+    ptr,
+};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE},
+    Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND, LPARAM, LRESULT,
+        WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    },
     System::{
-        Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+        Memory::{CreateMemoryResourceNotification, LowMemoryResourceNotification},
+        Power::{
+            GetSystemPowerStatus, RegisterPowerSettingNotification,
+            UnregisterPowerSettingNotification, HPOWERNOTIFY, SYSTEM_POWER_STATUS,
+        },
         Registry::{
             RegCloseKey, RegCreateKeyExW, RegQueryValueExW, RegSetValueExW, HKEY_CURRENT_USER,
             KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
         },
-        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-        Threading::{CreateMutexW, ReleaseMutex},
+        SystemInformation::GetSystemTimeAsFileTime,
+        SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_POWER_SAVING_STATUS},
+        Threading::{
+            CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenProcess,
+            ReleaseMutex, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+            INFINITE, PROCESS_TERMINATE,
+        },
     },
-    UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE},
+    UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindow, DEVICE_NOTIFY_WINDOW_HANDLE, SW_RESTORE,
+            WM_NCDESTROY, WM_POWERBROADCAST,
+        },
+    },
 };
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
@@ -19,6 +46,9 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
 }
 
 pub fn data_dir() -> PathBuf {
+    if let Some(home) = env::var_os("INERTIAL_HOME").filter(|home| !home.is_empty()) {
+        return PathBuf::from(home);
+    }
     env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir)
@@ -139,33 +169,228 @@ pub fn power() -> Value {
     })
 }
 
-pub fn system_memory() -> (u8, u64, u64) {
-    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
-        return (0, 0, 0);
-    }
-    (
-        status.dwMemoryLoad as u8,
-        status.ullAvailPhys,
-        status.ullTotalPhys,
-    )
-}
-
-pub fn trace_exceptions() {
-    unsafe extern "system" fn exception(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
-        if (*(*info).ExceptionRecord).ExceptionCode != 0xc0000005u32 as i32 {
+pub fn process_age_ms() -> u64 {
+    let ticks = |time: FILETIME| (time.dwHighDateTime as u64) << 32 | time.dwLowDateTime as u64;
+    unsafe {
+        let mut created: FILETIME = std::mem::zeroed();
+        let mut unused: [FILETIME; 3] = std::mem::zeroed();
+        let [exited, kernel, user] = &mut unused;
+        if GetProcessTimes(GetCurrentProcess(), &mut created, exited, kernel, user) == 0 {
             return 0;
         }
-        let name = wide("libcef.dll");
-        let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(name.as_ptr()) as usize;
-        let mut frames = [ptr::null_mut(); 64];
-        let count = windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), ptr::null_mut());
-        eprintln!("NATIVE EXCEPTION base={base:x} address={:p}", (*(*info).ExceptionRecord).ExceptionAddress);
-        for frame in &frames[..count as usize] {
-            eprintln!("FRAME {:p} cef-rva={:x}", *frame, (*frame as usize).wrapping_sub(base));
-        }
-        0
+        let mut now: FILETIME = std::mem::zeroed();
+        GetSystemTimeAsFileTime(&mut now);
+        ticks(now).saturating_sub(ticks(created)) / 10_000
     }
-    unsafe { windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(exception)); }
+}
+
+pub fn terminate(pid: u32) -> Result<(), String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if process.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let ok = TerminateProcess(process, 1);
+        let error = std::io::Error::last_os_error();
+        CloseHandle(process);
+        if ok == 0 {
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
+}
+
+pub struct MemoryWatcher {
+    stop: HANDLE,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+pub fn watch_low_memory(callback: impl Fn() + Send + 'static) -> Result<MemoryWatcher, String> {
+    let handle = unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let stop = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if stop.is_null() {
+        let error = std::io::Error::last_os_error().to_string();
+        unsafe {
+            CloseHandle(handle);
+        }
+        return Err(error);
+    }
+    let notification = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let stop_value = stop as usize;
+    let thread = std::thread::Builder::new()
+        .name("inertial-memory".into())
+        .spawn(move || {
+            let handles = [stop_value as HANDLE, notification.as_raw_handle()];
+            while unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) }
+                == WAIT_OBJECT_0 + 1
+            {
+                callback();
+                if unsafe { WaitForSingleObject(handles[0], 15000) } != WAIT_TIMEOUT {
+                    break;
+                }
+            }
+        });
+    match thread {
+        Ok(thread) => Ok(MemoryWatcher {
+            stop,
+            thread: Some(thread),
+        }),
+        Err(error) => {
+            unsafe {
+                CloseHandle(stop);
+            }
+            Err(error.to_string())
+        }
+    }
+}
+
+impl Drop for MemoryWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            SetEvent(self.stop);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        unsafe {
+            CloseHandle(self.stop);
+        }
+    }
+}
+
+pub struct PowerNotifications {
+    window: HWND,
+    handles: Vec<HPOWERNOTIFY>,
+    _callback: Box<Box<dyn Fn()>>,
+}
+
+unsafe extern "system" fn power_message(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    if message == WM_POWERBROADCAST {
+        let callback = &*(data as *const Box<dyn Fn()>);
+        callback();
+    } else if message == WM_NCDESTROY {
+        RemoveWindowSubclass(window, Some(power_message), id);
+    }
+    DefSubclassProc(window, message, wparam, lparam)
+}
+
+impl PowerNotifications {
+    pub fn start(window: HWND, callback: impl Fn() + 'static) -> Result<Self, String> {
+        let callback: Box<Box<dyn Fn()>> = Box::new(Box::new(callback));
+        unsafe {
+            if SetWindowSubclass(
+                window,
+                Some(power_message),
+                1,
+                callback.as_ref() as *const Box<dyn Fn()> as usize,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+        }
+        let mut listener = Self {
+            window,
+            handles: Vec::new(),
+            _callback: callback,
+        };
+        for guid in [&GUID_ACDC_POWER_SOURCE, &GUID_POWER_SAVING_STATUS] {
+            let handle = unsafe {
+                RegisterPowerSettingNotification(window, guid, DEVICE_NOTIFY_WINDOW_HANDLE)
+            };
+            if handle == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            listener.handles.push(handle);
+        }
+        Ok(listener)
+    }
+}
+
+impl Drop for PowerNotifications {
+    fn drop(&mut self) {
+        unsafe {
+            for handle in &self.handles {
+                UnregisterPowerSettingNotification(*handle);
+            }
+            RemoveWindowSubclass(self.window, Some(power_message), 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SendMessageW, HWND_MESSAGE, PBT_APMPOWERSTATUSCHANGE,
+    };
+
+    #[test]
+    fn memory_watcher_stops_while_idle_or_in_cooldown() {
+        let watcher = watch_low_memory(|| {}).unwrap();
+        let start = std::time::Instant::now();
+        drop(watcher);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn power_listener_receives_window_events_and_unsubscribes() {
+        let class = wide("STATIC");
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!window.is_null());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = PowerNotifications::start(window, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        unsafe {
+            SendMessageW(
+                window,
+                WM_POWERBROADCAST,
+                PBT_APMPOWERSTATUSCHANGE as usize,
+                0,
+            );
+        }
+        rx.try_recv().unwrap();
+        drop(listener);
+        unsafe {
+            SendMessageW(
+                window,
+                WM_POWERBROADCAST,
+                PBT_APMPOWERSTATUSCHANGE as usize,
+                0,
+            );
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        unsafe {
+            DestroyWindow(window);
+        }
+    }
 }

@@ -3,10 +3,12 @@ use crate::{
     model::Model,
     platform, scheme,
     sleep_hooks::{self, SleepHost},
-    sleep_types::{Action, SleepState},
+    watchers::ModsWatcher,
 };
 use cef::{wrapper::message_router::*, *};
 use inertial_cli::protocol::{Request as AgentRequest, Response as AgentResponse};
+use inertial_sleep::{Action, History, Policy, SleepState, System};
+use inertial_taskmgr::{kind_of, ProcSample, Sampler, SystemSample};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -14,19 +16,29 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, OnceLock,
+        mpsc, Arc, LazyLock, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+    SetParent, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
     WS_EX_NOACTIVATE, WS_VISIBLE,
 };
 
 thread_local! { static CORE: RefCell<Option<Core>> = const { RefCell::new(None) }; }
 static ROUTER: OnceLock<Arc<BrowserSideRouter>> = OnceLock::new();
+static STOPPED: AtomicBool = AtomicBool::new(false);
+static NET: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Default::default);
 
 type Job = Box<dyn FnOnce(&mut Core) + Send>;
+type SampleJob = Box<dyn FnOnce(&mut Core, &Metrics) + Send>;
+
+struct Metrics {
+    children: Vec<(u32, String)>,
+    samples: HashMap<u32, ProcSample>,
+    system: SystemSample,
+    net: HashMap<String, (u64, u64)>,
+}
 
 wrap_task! {
     struct UiTask { job: Arc<Mutex<Option<Job>>> }
@@ -40,6 +52,9 @@ wrap_task! {
 }
 
 fn later(delay: i64, job: impl FnOnce(&mut Core) + Send + 'static) {
+    if STOPPED.load(Ordering::Acquire) {
+        return;
+    }
     let mut task = UiTask::new(Arc::new(Mutex::new(Some(Box::new(job)))));
     if delay == 0 {
         post_task(ThreadId::UI, Some(&mut task));
@@ -58,13 +73,17 @@ struct Bridge;
 impl BrowserSideHandler for Bridge {
     fn on_query_str(
         &self,
-        _browser: Option<Browser>,
+        browser: Option<Browser>,
         frame: Option<Frame>,
         _query: i64,
         request: &str,
         _persistent: bool,
         callback: Arc<Mutex<dyn BrowserSideCallback>>,
     ) -> bool {
+        if request.len() > 1_048_576 {
+            callback.lock().unwrap().failure(413, "request too large");
+            return true;
+        }
         let value = match serde_json::from_str::<Value>(request) {
             Ok(value) => value,
             Err(error) => {
@@ -72,6 +91,8 @@ impl BrowserSideHandler for Bridge {
                 return true;
             }
         };
+        let main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
+        let frame_id = frame.as_ref().map(|frame| CefString::from(&frame.identifier()).to_string()).unwrap_or_default();
         let url = frame
             .map(|f| CefString::from(&f.url()).to_string())
             .unwrap_or_default();
@@ -79,13 +100,50 @@ impl BrowserSideHandler for Bridge {
             || url == "inertial://taskmanager/"
             || url == "inertial://taskmanager";
         let alt = value["cmd"] == "internal.altclick";
-        if !trusted && !alt {
+        let page = alt || value["cmd"] == "internal.audible" || value["cmd"] == "internal.form";
+        if !trusted && !page {
             callback.lock().unwrap().failure(403, "untrusted origin");
             return true;
         }
+        let identifier = browser.map(|b| b.identifier());
         later(0, move |core| {
+            let ui = core
+                .ui
+                .as_ref()
+                .and_then(|view| view.browser())
+                .is_some_and(|browser| Some(browser.identifier()) == identifier);
+            let content = core
+                .content
+                .iter()
+                .find(|(_, entry)| {
+                    Some(entry.browser.identifier()) == identifier
+                        && !core.closing_browsers.contains(&entry.browser.identifier())
+                })
+                .map(|(id, _)| id.clone());
+            if !bridge_allowed(
+                value["cmd"].as_str().unwrap_or(""),
+                ui,
+                trusted,
+                main,
+                content.is_some(),
+            ) {
+                callback.lock().unwrap().failure(403, "untrusted frame");
+                return;
+            }
             let result = if alt {
                 core.command(&json!({"cmd":"glance.open","url":value["url"]}))
+            } else if page {
+                match content {
+                    Some(id) => {
+                        let signal = value["cmd"].as_str().unwrap_or("").to_owned();
+                        let key = (identifier.unwrap_or_default(), frame_id, signal.clone());
+                        if value["on"] == true { core.page_signals.insert(key); }
+                        else { core.page_signals.remove(&key); }
+                        let on = core.page_signals.iter().any(|(browser, _, cmd)| Some(*browser) == identifier && *cmd == signal);
+                        core.command(&json!({"cmd":signal,"id":id,"on":on}))
+                    }
+                    None => Ok(()),
+                }
             } else {
                 core.command(&value)
             };
@@ -98,6 +156,20 @@ impl BrowserSideHandler for Bridge {
     }
 }
 
+fn bridge_allowed(cmd: &str, ui: bool, trusted: bool, main: bool, content: bool) -> bool {
+    if matches!(cmd, "internal.altclick" | "internal.audible" | "internal.form") {
+        return content;
+    }
+    if !main {
+        return false;
+    }
+    match cmd {
+        "internal.ready" | "internal.painted" => ui && trusted,
+        cmd if cmd.starts_with("internal.") => false,
+        _ => trusted && (ui || content),
+    }
+}
+
 struct Content {
     browser: Browser,
     registration: Option<Registration>,
@@ -107,7 +179,7 @@ struct Pending {
     kind: String,
     tab: String,
     timeout_ms: u64,
-    retry: Option<(AgentRequest, std::time::Instant)>,
+    retry: Option<(AgentRequest, std::time::Instant, u64)>,
 }
 
 struct Core {
@@ -115,36 +187,65 @@ struct Core {
     data: PathBuf,
     window: Option<Window>,
     ui: Option<BrowserView>,
+    ui_pending: bool,
     content: HashMap<String, Content>,
     creating: HashSet<String>,
     canceled: HashSet<String>,
+    pending_urls: HashMap<String, String>,
+    page_signals: HashSet<(i32, String, String)>,
     rect: Rect,
     state_pending: bool,
     save_generation: u64,
     ready: bool,
     closing: bool,
-    enabled: Arc<AtomicBool>,
+    credentials: Option<agent::Credentials>,
+    agent_generation: u64,
     pipe: Option<agent::AgentServer>,
+    mods_watcher: Option<ModsWatcher>,
+    power_notifications: Option<platform::PowerNotifications>,
+    memory_watcher: Option<platform::MemoryWatcher>,
     pending: HashMap<i32, Pending>,
     next_cdp: i32,
     taskmgr: bool,
+    taskmgr_generation: u64,
     power: Value,
     mods: Value,
-    tick: u64,
-    live_browsers: usize,
+    browsers: HashMap<i32, Browser>,
+    closing_browsers: HashSet<i32>,
+    downloads: HashMap<String, HashSet<u32>>,
+    history: History,
+    history_writable: bool,
+    history_dirty: bool,
+    sampler: Option<Sampler>,
+    sampler_thread: Option<std::thread::JoinHandle<()>>,
+    sample_jobs: Vec<SampleJob>,
+    pids: HashMap<String, u32>,
+    children: HashSet<u32>,
+    net_prev: HashMap<String, (u64, u64, Instant)>,
 }
 
 impl Core {
     fn new(model: Model, data: PathBuf) -> Self {
         Self {
-            enabled: Arc::new(AtomicBool::new(model.state.agent_enabled)),
+            history: History::default(),
+            history_writable: false,
+            history_dirty: false,
+            sampler: None,
+            sampler_thread: None,
+            sample_jobs: Vec::new(),
+            pids: HashMap::new(),
+            children: HashSet::new(),
+            net_prev: HashMap::new(),
             model,
             data,
             window: None,
             ui: None,
+            ui_pending: false,
             content: HashMap::new(),
             creating: HashSet::new(),
             canceled: HashSet::new(),
+            pending_urls: HashMap::new(),
+            page_signals: HashSet::new(),
             rect: Rect {
                 x: 260,
                 y: 50,
@@ -155,14 +256,21 @@ impl Core {
             save_generation: 0,
             ready: false,
             closing: false,
+            credentials: None,
+            agent_generation: 0,
             pipe: None,
+            mods_watcher: None,
+            power_notifications: None,
+            memory_watcher: None,
             pending: HashMap::new(),
             next_cdp: 1,
             taskmgr: false,
+            taskmgr_generation: 0,
             power: Value::Null,
             mods: Value::Null,
-            tick: 0,
-            live_browsers: 0,
+            browsers: HashMap::new(),
+            closing_browsers: HashSet::new(),
+            downloads: HashMap::new(),
         }
     }
     fn emit(&self, event: &str, data: &Value) {
@@ -195,6 +303,7 @@ impl Core {
             self.state_pending = true;
             later(16, |core| {
                 core.state_pending = false;
+                core.refresh_host_state();
                 core.emit("state", &serde_json::to_value(&core.model.state).unwrap());
             });
         }
@@ -209,14 +318,33 @@ impl Core {
         });
     }
     fn browser(&self, id: &str) -> Option<Browser> {
-        self.content.get(id).map(|entry| entry.browser.clone())
+        self.content
+            .get(id)
+            .filter(|entry| !self.closing_browsers.contains(&entry.browser.identifier()))
+            .map(|entry| entry.browser.clone())
+    }
+    fn current_browser(&self, id: &str, identifier: Option<i32>) -> bool {
+        self.content.get(id).is_some_and(|entry| {
+            Some(entry.browser.identifier()) == identifier
+                && !self.closing_browsers.contains(&entry.browser.identifier())
+        })
+    }
+    fn clear_frame_signals(&mut self, id: &str, identifier: i32, frame: Option<&str>) {
+        self.page_signals.retain(|(browser, source, _)| *browser != identifier || frame.is_some_and(|frame| source != frame));
+        let audible = self.page_signals.iter().any(|(browser, _, signal)| *browser == identifier && signal == "internal.audible");
+        let unsaved = self.page_signals.iter().any(|(browser, _, signal)| *browser == identifier && signal == "internal.form");
+        if let Some(tab) = self.model.tab_mut(id) { tab.audible = audible; }
+        if unsaved { self.model.unsaved.insert(id.into()); }
+        else { self.model.unsaved.remove(id); }
     }
     fn ensure(&mut self, id: &str) -> Result<(), String> {
+        if self.closing {
+            return Err("browser is closing".into());
+        }
         if self.content.contains_key(id) {
             return Ok(());
         }
         if self.creating.contains(id) {
-            self.canceled.remove(id);
             return Ok(());
         }
         let url = if id == "glance" {
@@ -257,16 +385,31 @@ impl Core {
         Ok(())
     }
     fn close_content(&mut self, id: &str) {
+        self.pending_urls.remove(id);
         if self.creating.contains(id) {
             self.canceled.insert(id.to_owned());
         }
-        if let Some(entry) = self.content.remove(id) {
-            if let Some(host) = entry.browser.host() {
-                host.close_browser(1);
+        self.pids.remove(id);
+        if let Some(entry) = self.content.get(id) {
+            if self.closing_browsers.insert(entry.browser.identifier()) {
+                close_child(&entry.browser);
             }
         }
     }
     fn sync(&mut self) -> Result<(), String> {
+        if self.closing {
+            return Ok(());
+        }
+        let canceled: Vec<_> = self
+            .creating
+            .iter()
+            .filter(|id| {
+                (id.as_str() == "glance" && self.model.state.glance.is_none())
+                    || (id.as_str() != "glance" && self.model.tab(id).is_none())
+            })
+            .cloned()
+            .collect();
+        self.canceled.extend(canceled);
         let removed: Vec<_> = self
             .content
             .keys()
@@ -300,7 +443,7 @@ impl Core {
             .unwrap_or_default();
         let boxes = split_rects(&self.rect, visible.len(), layout, &ratios);
         for (id, entry) in &self.content {
-            if id == "glance" {
+            if id == "glance" || self.closing_browsers.contains(&entry.browser.identifier()) {
                 continue;
             }
             let index = visible.iter().position(|v| v == id);
@@ -342,18 +485,63 @@ impl Core {
         Ok(())
     }
     fn command(&mut self, value: &Value) -> Result<(), String> {
+        if self.closing {
+            return Err("browser is closing".into());
+        }
         let cmd = value["cmd"].as_str().ok_or("missing cmd")?;
         let id = value["id"]
             .as_str()
             .map(str::to_owned)
             .or_else(|| self.model.state.active_tab.clone())
             .unwrap_or_default();
+        let before = self.model.state.active_tab.clone();
         match cmd {
             "internal.ready" => {
+                self.emit("state", &serde_json::to_value(&self.model.state).unwrap());
+                if !self.ready {
+                    if let Some(frame) = self
+                        .ui
+                        .as_ref()
+                        .and_then(|v| v.browser())
+                        .and_then(|b| b.main_frame())
+                    {
+                        frame.execute_java_script(Some(&CefString::from("requestAnimationFrame(()=>requestAnimationFrame(()=>window.cefQuery({request:JSON.stringify({cmd:'internal.painted'}),onSuccess:()=>{},onFailure:()=>{}})))")), None, 0);
+                    }
+                } else {
+                    self.emit("mods", &self.mods);
+                    self.emit("power", &self.power);
+                }
+                return Ok(());
+            }
+            "internal.painted" => {
+                if !self.ready {
+                    use std::io::Write;
+                    let line = format!("ready {}\n", platform::process_age_ms());
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(self.data.join("inertial.log"))
+                        .and_then(|mut log| log.write_all(line.as_bytes()));
+                }
                 self.start_services();
-                self.changed();
                 self.emit("mods", &self.mods);
                 self.emit("power", &self.power);
+                return Ok(());
+            }
+            "internal.audible" | "internal.form" => {
+                let on = value["on"].as_bool().unwrap_or(false);
+                if cmd == "internal.audible" {
+                    let tab = self.model.tab_mut(&id).ok_or("unknown tab")?;
+                    tab.audible = on;
+                } else if on {
+                    self.model.unsaved.insert(id.clone());
+                } else {
+                    self.model.unsaved.remove(&id);
+                }
+                if on {
+                    self.wake_protected(&id);
+                }
+                self.changed();
                 return Ok(());
             }
             "ui.layout" => {
@@ -386,10 +574,11 @@ impl Core {
             "nav.go" => {
                 self.model.command(value)?;
                 self.ensure(&id)?;
+                let url = self.model.tab(&id).ok_or("unknown tab")?.url.clone();
                 if let Some(frame) = self.browser(&id).and_then(|b| b.main_frame()) {
-                    frame.load_url(Some(&CefString::from(
-                        self.model.tab(&id).unwrap().url.as_str(),
-                    )));
+                    frame.load_url(Some(&CefString::from(url.as_str())));
+                } else {
+                    self.pending_urls.insert(id.clone(), url);
                 }
             }
             "glance.open" => {
@@ -407,30 +596,50 @@ impl Core {
                 self.emit("mods", &self.mods);
             }
             "taskmgr.subscribe" => {
-                self.taskmgr = value["on"].as_bool().unwrap_or(false);
-                if self.taskmgr {
-                    self.emit_taskmgr();
+                let on = value["on"].as_bool().unwrap_or(false);
+                if on != self.taskmgr {
+                    self.taskmgr = on;
+                    self.taskmgr_generation += 1;
+                    if on {
+                        self.emit_taskmgr();
+                        let generation = self.taskmgr_generation;
+                        later(1000, move |core| core.taskmgr_tick(generation));
+                    }
                 }
                 return Ok(());
             }
             "taskmgr.kill" => {
-                return Err("process sampler is not integrated; end a tab with tab.close".into());
+                let pid = value["pid"]
+                    .as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .ok_or("invalid pid")?;
+                if !self.children.contains(&pid) || self.pids.get("ui") == Some(&pid) {
+                    return Err("not a killable Inertial child process".into());
+                }
+                platform::terminate(pid)?;
+                let owned: Vec<_> = self
+                    .pids
+                    .iter()
+                    .filter(|(_, p)| **p == pid)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in owned {
+                    self.close_content(&id);
+                    if let Some(tab) = self.model.tab_mut(&id) {
+                        tab.sleep = SleepState::Discarded;
+                        tab.loading = false;
+                    }
+                }
             }
             _ => {
                 self.model.command(value)?;
             }
         }
-        self.enabled
-            .store(self.model.state.agent_enabled, Ordering::Release);
+        if cmd == "agent.toggle" || (cmd == "settings.set" && value["key"] == "agentEnabled") {
+            self.reconcile_agent()?;
+        }
         self.sync()?;
-        if matches!(
-            cmd,
-            "tab.activate"
-                | "workspace.switch"
-                | "workspace.next"
-                | "workspace.prev"
-                | "split.open"
-        ) {
+        if self.model.state.active_tab != before || matches!(cmd, "tab.activate" | "split.open") {
             let visible: Vec<_> = self
                 .model
                 .state
@@ -445,6 +654,9 @@ impl Core {
                     json!({"state":"active"}),
                     None,
                 );
+                if let Some(tab) = self.model.tab_mut(&id) {
+                    tab.sleep = SleepState::Live;
+                }
             }
         }
         if cmd == "tab.activate" || cmd == "tab.wake" {
@@ -452,52 +664,352 @@ impl Core {
                 host.set_focus(1);
             }
         }
+        if self.model.state.active_tab != before {
+            if let Some(tab) = self
+                .model
+                .state
+                .active_tab
+                .as_deref()
+                .and_then(|id| self.model.tab(id))
+            {
+                self.history
+                    .record_activation(&sleep_hooks::host_of(&tab.url), now_secs());
+                self.history_dirty = true;
+            }
+        }
         self.changed();
         Ok(())
     }
+    fn with_sample(&mut self, job: SampleJob) {
+        if self.closing || !self.ready {
+            return;
+        }
+        self.sample_jobs.push(job);
+        if self.sample_jobs.len() > 1 {
+            return;
+        }
+        let sampler = self.sampler.take();
+        let root = std::process::id();
+        let spawned = std::thread::Builder::new()
+            .name("inertial-sampler".into())
+            .spawn(move || {
+                let mut sampler = sampler.unwrap_or_default();
+                let children = Sampler::children_of(root);
+                let pids: Vec<u32> = std::iter::once(root)
+                    .chain(children.iter().map(|(pid, _)| *pid))
+                    .collect();
+                let samples = sampler
+                    .sample(&pids)
+                    .into_iter()
+                    .map(|sample| (sample.pid, sample))
+                    .collect();
+                let system = Sampler::system();
+                later(0, move |core| {
+                    if let Some(thread) = core.sampler_thread.take() {
+                        let _ = thread.join();
+                    }
+                    core.sampler = Some(sampler);
+                    core.children = children.iter().map(|(pid, _)| *pid).collect();
+                    let metrics = Metrics {
+                        net: core.net_rates(),
+                        children,
+                        samples,
+                        system,
+                    };
+                    for job in std::mem::take(&mut core.sample_jobs) {
+                        job(core, &metrics);
+                    }
+                });
+            });
+        match spawned {
+            Ok(thread) => self.sampler_thread = Some(thread),
+            Err(_) => self.sample_jobs.clear(),
+        }
+    }
+    fn net_rates(&mut self) -> HashMap<String, (u64, u64)> {
+        let now = Instant::now();
+        let totals = {
+            let mut net = NET.lock().unwrap();
+            net.retain(|id, _| self.model.tab(id).is_some());
+            net.clone()
+        };
+        self.net_prev.retain(|id, _| totals.contains_key(id));
+        totals
+            .into_iter()
+            .map(|(id, (rx, tx))| {
+                let (old_rx, old_tx, at) = self
+                    .net_prev
+                    .insert(id.clone(), (rx, tx, now))
+                    .unwrap_or((rx, tx, now));
+                let secs = now.duration_since(at).as_secs_f64();
+                let rate = |new: u64, old: u64| {
+                    if secs > 0.0 {
+                        (new.saturating_sub(old) as f64 / secs) as u64
+                    } else {
+                        0
+                    }
+                };
+                (id, (rate(rx, old_rx), rate(tx, old_tx)))
+            })
+            .collect()
+    }
+    fn owners(&self) -> HashMap<u32, Vec<(String, String, SleepState)>> {
+        let mut owners: HashMap<u32, Vec<_>> = HashMap::new();
+        for tab in &self.model.state.tabs {
+            if let Some(pid) = self.pids.get(&tab.id) {
+                owners.entry(*pid).or_default().push((
+                    tab.id.clone(),
+                    tab.title.clone(),
+                    tab.sleep,
+                ));
+            }
+        }
+        owners
+    }
+    fn policy(&self) -> Option<Policy> {
+        let scale = match self.model.state.settings["sleepAggressiveness"].as_str() {
+            Some("off") => return None,
+            Some("relaxed") => 2.0,
+            Some("aggressive") => 0.5,
+            _ => 1.0,
+        };
+        let mut policy = Policy::default();
+        policy.throttle_after_secs *= scale;
+        policy.freeze_after_secs *= scale;
+        policy.discard_after_secs *= scale;
+        Some(policy)
+    }
+    fn sleep_tick(&mut self) {
+        if self.closing {
+            return;
+        }
+        self.with_sample(Box::new(|core, metrics| core.run_policy(metrics)));
+    }
+    fn schedule_sleep(&mut self) {
+        later(15000, |core| {
+            if !core.closing {
+                core.sleep_tick();
+                core.schedule_sleep();
+            }
+        });
+    }
+    fn run_policy(&mut self, metrics: &Metrics) {
+        let Some(policy) = self.policy().filter(|_| !self.closing) else {
+            return;
+        };
+        let s = &metrics.system;
+        let battery_saver = match self.model.state.settings["batterySaverBehaviour"].as_str() {
+            Some("always") => true,
+            Some("never") => false,
+            _ => s.battery_saver,
+        };
+        let system = System {
+            on_battery: s.on_battery,
+            battery_saver,
+            battery_pct: s.battery_pct,
+            mem_load_pct: s.mem_load_pct,
+            avail_phys_bytes: s.avail_phys_bytes,
+            total_phys_bytes: s.total_phys_bytes,
+        };
+        let mut snapshot = sleep_hooks::gather_signals(self, system);
+        for tab in &mut snapshot.tabs {
+            if let Some(sample) = self
+                .pids
+                .get(&tab.id)
+                .and_then(|pid| metrics.samples.get(pid))
+            {
+                tab.cpu_pct = sample.cpu_pct;
+                tab.private_bytes = sample.private_bytes;
+                tab.gpu_bytes = sample.gpu_dedicated.saturating_add(sample.gpu_shared);
+            }
+            if let Some((rx, tx)) = metrics.net.get(&tab.id) {
+                tab.net_bytes_per_sec = rx.saturating_add(*tx);
+            }
+        }
+        let actions = policy.decide(&snapshot, &mut self.history);
+        if self.history_dirty {
+            self.history_dirty = false;
+            self.save_history();
+        }
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            let _ = sleep_hooks::apply(self, action);
+        }
+        let _ = self.sync();
+        self.changed();
+    }
+    fn save_history(&self) {
+        if !self.history_writable {
+            return;
+        }
+        if let Ok(value) = serde_json::to_value(&self.history) {
+            if let Err(error) =
+                crate::model::atomic_json(&self.data.join("sleep-history.json"), &value)
+            {
+                eprintln!("save sleep history: {error}");
+            }
+        }
+    }
     fn start_services(&mut self) {
-        if self.ready {
+        if self.ready || self.closing {
             return;
         }
         self.ready = true;
+        if let Err(error) = self.model.load_settings(&self.data) {
+            eprintln!("load settings: {error}");
+        }
+        if std::env::var_os("INERTIAL_AGENT").is_some_and(|value| value == "1") {
+            self.model.state.agent_enabled = true;
+        }
+        match crate::model::load_json(&self.data.join("sleep-history.json")) {
+            Ok(history) => {
+                self.history = history.unwrap_or_default();
+                self.history_writable = true;
+            }
+            Err(error) => eprintln!("load sleep history: {error}"),
+        }
         if let Err(error) = platform::register_gpu_preference() {
             eprintln!("GPU preference: {error}");
         }
         self.power = platform::power();
-        self.update_mods();
-        let enabled = self.enabled.clone();
-        self.pipe = match agent::start(self.enabled.clone(), move |request, stop| {
-            let timeout = if request.cmd == "waitFor" {
-                request
-                    .args
-                    .get("timeoutMs")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(10000)
-                    .saturating_add(5000)
-            } else {
-                15000
-            };
-            let (tx, rx) = mpsc::channel();
-            later(0, move |core| core.agent_command(request, tx));
-            let deadline =
-                std::time::Instant::now() + Duration::from_millis(timeout.min(3_600_000));
-            while !stop.load(Ordering::Acquire) && enabled.load(Ordering::Acquire) {
-                match rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(response) => return response,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(_) if std::time::Instant::now() >= deadline => break,
-                    Err(_) => {}
-                }
-            }
-            AgentResponse::failure("browser request stopped or timed out")
-        }) {
-            Ok(pipe) => Some(pipe),
+        let directory = platform::mods_dir();
+        self.mods_watcher = match std::fs::create_dir_all(&directory)
+            .map_err(|error| error.to_string())
+            .and_then(|_| {
+                ModsWatcher::start(&directory, || {
+                    later(0, |core| {
+                        if !core.closing {
+                            core.update_mods();
+                        }
+                    })
+                })
+            }) {
+            Ok(watcher) => Some(watcher),
             Err(error) => {
-                eprintln!("agent pipe: {error}");
+                eprintln!("mods watcher: {error}");
                 None
             }
         };
-        later(200, |core| core.service_tick());
+        self.update_mods();
+        self.power_notifications = match self
+            .window
+            .as_ref()
+            .ok_or_else(|| "window not ready".to_string())
+            .and_then(|window| {
+                platform::PowerNotifications::start(window.window_handle().0.cast(), || {
+                    later(0, |core| core.refresh_power())
+                })
+            }) {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                eprintln!("power notifications: {error}");
+                None
+            }
+        };
+        if self.power_notifications.is_none() {
+            // shortcut: power changes poll every 30 seconds if window notifications are unavailable, remove fallback when notifications are guaranteed
+            later(30000, |core| core.power_tick());
+        }
+        self.credentials = match agent::Credentials::new() {
+            Ok(credentials) => Some(credentials),
+            Err(error) => {
+                eprintln!("agent credentials: {error}");
+                None
+            }
+        };
+        if let Err(error) = self.reconcile_agent() {
+            eprintln!("agent pipe: {error}");
+        }
+        self.schedule_sleep();
+        match platform::watch_low_memory(|| later(0, |core| core.sleep_tick())) {
+            Ok(watcher) => self.memory_watcher = Some(watcher),
+            Err(error) => eprintln!("memory notifications: {error}"),
+        }
+        self.changed();
+    }
+    fn reconcile_agent(&mut self) -> Result<(), String> {
+        if !self.model.state.agent_enabled || self.closing {
+            if self.pipe.is_some() {
+                self.agent_generation += 1;
+                self.pipe.take();
+                for (_, pending) in self.pending.drain() {
+                    let _ = pending
+                        .reply
+                        .send(AgentResponse::failure("agent control is off"));
+                }
+            }
+            return Ok(());
+        }
+        if self.ready && self.pipe.is_none() {
+            self.agent_generation += 1;
+            let generation = self.agent_generation;
+            let credentials = self
+                .credentials
+                .as_ref()
+                .ok_or("agent credentials unavailable")?;
+            self.pipe = Some(agent::start(credentials, move |request, reply| {
+                later(0, move |core| {
+                    if core.closing || generation != core.agent_generation {
+                        let _ = reply.send(AgentResponse::failure("agent control is off"));
+                    } else {
+                        core.agent_command(request, reply);
+                    }
+                });
+            })?);
+        }
+        Ok(())
+    }
+    fn stop_services(&mut self) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        self.agent_generation += 1;
+        self.pipe.take();
+        self.mods_watcher.take();
+        self.power_notifications.take();
+        self.memory_watcher.take();
+        if let Some(thread) = self.sampler_thread.take() {
+            let _ = thread.join();
+        }
+        self.sample_jobs.clear();
+        for (_, pending) in self.pending.drain() {
+            let _ = pending
+                .reply
+                .send(AgentResponse::failure("browser is closing"));
+        }
+    }
+    fn close_all(&mut self) {
+        if !self.closing {
+            self.stop_services();
+            if let Err(error) = self.model.save(&self.data) {
+                eprintln!("save session: {error}");
+            }
+            self.save_history();
+        }
+        self.canceled.extend(self.creating.iter().cloned());
+        let ids: Vec<_> = self.content.keys().cloned().collect();
+        for id in ids {
+            self.close_content(&id);
+        }
+        for (identifier, browser) in &self.browsers {
+            if self.closing_browsers.insert(*identifier) {
+                if let Some(host) = browser.host() {
+                    host.close_browser(1);
+                }
+            }
+        }
+    }
+    fn wake_protected(&mut self, id: &str) {
+        if self
+            .model
+            .tab(id)
+            .is_some_and(|tab| matches!(tab.sleep, SleepState::Throttled | SleepState::Frozen))
+        {
+            let _ = sleep_hooks::apply(self, Action::Wake(id.into()));
+        }
     }
     fn update_mods(&mut self) {
         let directory = platform::mods_dir();
@@ -532,38 +1044,61 @@ impl Core {
             self.emit("mods", &self.mods);
         }
     }
-    fn service_tick(&mut self) {
-        if self.closing {
-            return;
-        }
-        self.tick += 1;
-        self.update_mods();
-        if self.tick % 150 == 0 {
-            let power = platform::power();
-            if power != self.power {
-                self.power = power;
-                self.emit("power", &self.power);
+    fn refresh_host_state(&mut self) {
+        for (id, entry) in &self.content {
+            if self.closing_browsers.contains(&entry.browser.identifier()) {
+                continue;
             }
-        }
-        if self.taskmgr && self.tick % 5 == 0 {
-            self.emit_taskmgr();
-        }
-        if self.tick % 5 == 0 {
-            for (id, entry) in &self.content {
-                if let (Some(tab), Some(host)) = (self.model.tab_mut(id), entry.browser.host()) {
-                    tab.muted = host.is_audio_muted() != 0;
-                    if host.has_dev_tools() != 0 {
-                        self.model.devtools.insert(id.clone());
-                    } else {
-                        self.model.devtools.remove(id);
-                    }
+            if let (Some(tab), Some(host)) = (self.model.tab_mut(id), entry.browser.host()) {
+                tab.muted = host.is_audio_muted() != 0;
+                if host.has_dev_tools() != 0 {
+                    self.model.devtools.insert(id.clone());
+                } else {
+                    self.model.devtools.remove(id);
                 }
             }
         }
-        later(200, |core| core.service_tick());
     }
-    fn emit_taskmgr(&self) {
-        self.emit("taskmgr", &json!({"rows":[],"totals":{"cpu":0,"workingSet":0,"privateBytes":0,"gpuDedicated":0,"gpuShared":0,"gpuEngine":0,"ioRead":0,"ioWrite":0,"netRx":0,"netTx":0,"uptimeSec":0},"unavailable":"process sampler not integrated"}));
+    fn refresh_power(&mut self) {
+        if self.closing {
+            return;
+        }
+        let power = platform::power();
+        if power != self.power {
+            self.power = power;
+            self.emit("power", &self.power);
+            self.sleep_tick();
+        }
+    }
+    fn power_tick(&mut self) {
+        if self.closing || self.power_notifications.is_some() {
+            return;
+        }
+        self.refresh_power();
+        later(30000, |core| core.power_tick());
+    }
+    fn taskmgr_tick(&mut self, generation: u64) {
+        if self.closing || !self.taskmgr || generation != self.taskmgr_generation {
+            return;
+        }
+        self.emit_taskmgr();
+        later(1000, move |core| core.taskmgr_tick(generation));
+    }
+    fn emit_taskmgr(&mut self) {
+        self.with_sample(Box::new(|core, metrics| {
+            if core.taskmgr && !core.closing {
+                let snapshot = core.task_snapshot(metrics);
+                core.emit("taskmgr", &snapshot);
+            }
+        }));
+    }
+    fn task_snapshot(&self, metrics: &Metrics) -> Value {
+        task_snapshot(
+            std::process::id(),
+            metrics,
+            &self.owners(),
+            self.pids.get("ui").copied(),
+        )
     }
 }
 
@@ -626,22 +1161,54 @@ impl Core {
             let _ = reply.send(AgentResponse::failure("timeoutMs is out of range"));
             return;
         };
-        self.agent_dispatch(request, reply, deadline);
+        self.agent_dispatch(request, reply, deadline, self.agent_generation);
     }
     fn agent_dispatch(
         &mut self,
         request: AgentRequest,
         reply: mpsc::Sender<AgentResponse>,
         deadline: std::time::Instant,
+        generation: u64,
     ) {
-        let retry = request.clone();
+        if self.closing || generation != self.agent_generation {
+            let _ = reply.send(AgentResponse::failure("agent control is off"));
+            return;
+        }
+        let mut retry = request.clone();
         let args = Value::Object(request.args);
         let result = (|| -> Result<Option<Value>, String> {
-            if !self.enabled.load(Ordering::Acquire) {
+            if !self.model.state.agent_enabled {
                 return Err("agent control is off".into());
             }
             match request.cmd.as_str() {
                 "tabs" => return Ok(Some(serde_json::to_value(&self.model.state.tabs).unwrap())),
+                "state" => return Ok(Some(serde_json::to_value(&self.model.state).unwrap())),
+                "bridge" => {
+                    let command = &args["command"];
+                    if command["cmd"]
+                        .as_str()
+                        .is_none_or(|cmd| cmd.starts_with("internal."))
+                    {
+                        return Err("bridge needs a UI command object".into());
+                    }
+                    self.command(command)?;
+                    return Ok(Some(json!({})));
+                }
+                "taskmgr" => {
+                    let reply = reply.clone();
+                    self.with_sample(Box::new(move |core, metrics| {
+                        let _ = reply.send(AgentResponse::success(core.task_snapshot(metrics)));
+                    }));
+                    return Ok(None);
+                }
+                "quit" => {
+                    later(50, |core| {
+                        if let Some(window) = &core.window {
+                            window.close();
+                        }
+                    });
+                    return Ok(Some(json!({"quitting":true})));
+                }
                 "open" => {
                     let url = args["url"].as_str().ok_or("missing url")?;
                     let id = self.model.new_tab(url, crate::model::AGENTS, true);
@@ -665,6 +1232,7 @@ impl Core {
                 .map(str::to_owned)
                 .or_else(|| self.model.state.active_tab.clone())
                 .ok_or("no active tab")?;
+            retry.args.insert("tab".into(), json!(id));
             if self.model.tab(&id).is_none() {
                 return Err("unknown tab".into());
             }
@@ -681,28 +1249,30 @@ impl Core {
                     return Err("browser creation timed out".into());
                 }
                 let tx = reply.clone();
-                later(30, move |core| core.agent_dispatch(retry, tx, deadline));
+                later(30, move |core| {
+                    core.agent_dispatch(retry, tx, deadline, generation)
+                });
                 return Ok(None);
             }
             if request.cmd == "goto" {
                 self.command(&json!({"cmd":"nav.go","id":id,"url":args["url"]}))?;
                 return Ok(Some(json!({"tab":id})));
             }
+            let remaining = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
             let pending = Pending {
                 reply: reply.clone(),
                 kind: request.cmd.clone(),
                 tab: id.clone(),
                 timeout_ms: if request.cmd == "waitFor" {
-                    deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64
-                        + 1000
+                    remaining.saturating_add(1000)
                 } else {
                     14000
                 },
                 retry: if request.cmd == "waitFor" {
-                    Some((retry, deadline))
+                    Some((retry, deadline, generation))
                 } else {
                     None
                 },
@@ -755,10 +1325,7 @@ impl Core {
                 "scroll" => agent_scripts::scroll(args["dy"].as_i64().ok_or("missing dy")?),
                 "waitFor" => agent_scripts::wait_for(
                     args["selector"].as_str().ok_or("missing selector")?,
-                    deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64,
+                    remaining,
                 ),
                 _ => return Err("unknown agent command".into()),
             };
@@ -794,6 +1361,14 @@ impl Core {
             84 if ctrl => json!({"cmd":"tab.new"}),
             87 if ctrl => json!({"cmd":"tab.close","id":active}),
             76 if ctrl => {
+                if let Some(host) = self
+                    .ui
+                    .as_ref()
+                    .and_then(|v| v.browser())
+                    .and_then(|b| b.host())
+                {
+                    host.set_focus(1);
+                }
                 self.emit("focusUrl", &json!({}));
                 return;
             }
@@ -853,6 +1428,9 @@ impl Core {
 }
 
 impl SleepHost for Core {
+    fn refresh_signals(&mut self) {
+        self.refresh_host_state();
+    }
     fn model(&self) -> &Model {
         &self.model
     }
@@ -890,10 +1468,10 @@ wrap_dev_tools_message_observer! {
             later(0, move |core| {
                 if let Some(pending) = core.pending.remove(&id) {
                     if success == 0 && navigation_context_lost(&result) {
-                        if let Some((request, deadline)) = pending.retry.as_ref() {
+                        if let Some((request, deadline, generation)) = pending.retry.as_ref() {
                             if std::time::Instant::now() < *deadline {
-                                let request = request.clone(); let deadline = *deadline; let reply = pending.reply.clone();
-                                later(50, move |core| core.agent_dispatch(request, reply, deadline));
+                                let request = request.clone(); let deadline = *deadline; let generation = *generation; let reply = pending.reply.clone();
+                                later(50, move |core| core.agent_dispatch(request, reply, deadline, generation));
                                 return;
                             }
                         }
@@ -923,6 +1501,96 @@ fn navigation_context_lost(result: &Value) -> bool {
     message.contains("execution context was destroyed")
         || message.contains("cannot find context with specified id")
         || message.contains("inspected target navigated")
+}
+
+const PAGE_HOOKS: &str = "(()=>{const q=m=>window.cefQuery&&window.cefQuery({request:JSON.stringify(m),onSuccess:()=>{},onFailure:()=>{}});let a=false,f=false;document.addEventListener('click',e=>{const l=e.target.closest&&e.target.closest('a[href]');if(e.altKey&&l){e.preventDefault();e.stopImmediatePropagation();q({cmd:'internal.altclick',url:l.href})}},true);const s=()=>{const p=[...document.querySelectorAll('audio,video')].some(m=>!m.paused&&!m.ended&&!m.muted&&m.volume>0);if(p!==a){a=p;q({cmd:'internal.audible',on:p})}};for(const t of ['play','playing','pause','ended','volumechange','emptied'])document.addEventListener(t,s,true);document.addEventListener('input',e=>{if(!f&&e.isTrusted){f=true;q({cmd:'internal.form',on:true})}},true);document.addEventListener('submit',()=>{if(f){f=false;q({cmd:'internal.form',on:false})}},true)})()";
+
+fn now_secs() -> u64 {
+    crate::model::now_ms() / 1000
+}
+
+fn task_snapshot(
+    root: u32,
+    metrics: &Metrics,
+    owners: &HashMap<u32, Vec<(String, String, SleepState)>>,
+    ui: Option<u32>,
+) -> Value {
+    let fields = [
+        "cpu",
+        "workingSet",
+        "privateBytes",
+        "gpuDedicated",
+        "gpuShared",
+        "gpuEngine",
+        "ioRead",
+        "ioWrite",
+        "netRx",
+        "netTx",
+    ];
+    let mut totals = [0.0f64; 10];
+    let mut rows = Vec::new();
+    let processes = std::iter::once((root, "")).chain(
+        metrics
+            .children
+            .iter()
+            .map(|(pid, cmd)| (*pid, cmd.as_str())),
+    );
+    for (pid, cmd) in processes {
+        let sample = metrics.samples.get(&pid).cloned().unwrap_or_default();
+        let tabs = owners.get(&pid).filter(|tabs| !tabs.is_empty());
+        let kind = match (pid == root, Some(pid) == ui, kind_of(cmd)) {
+            (true, _, _) => "browser",
+            (_, true, _) => "ui",
+            (_, _, "browser") => "utility",
+            (_, _, kind) => kind,
+        };
+        let name = match kind {
+            "browser" => "Inertial".to_string(),
+            "ui" => "Inertial UI".into(),
+            "gpu" => "GPU process".into(),
+            "network" => "Network service".into(),
+            "extension" => "Extension".into(),
+            "tab" => tabs
+                .map(|tabs| {
+                    tabs.iter()
+                        .map(|t| t.1.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "Renderer".into()),
+            _ => "Utility".into(),
+        };
+        let mut row = json!({
+            "pid": pid, "name": name, "kind": kind,
+            "cpu": sample.cpu_pct, "workingSet": sample.working_set, "privateBytes": sample.private_bytes,
+            "gpuDedicated": sample.gpu_dedicated, "gpuShared": sample.gpu_shared, "gpuEngine": sample.gpu_engine_pct,
+            "ioRead": sample.io_read_bps, "ioWrite": sample.io_write_bps, "uptimeSec": sample.uptime_secs,
+        });
+        if let (Some(tabs), "tab") = (tabs, kind) {
+            let (rx, tx) = tabs
+                .iter()
+                .filter_map(|t| metrics.net.get(&t.0))
+                .fold((0u64, 0u64), |(a, b), (rx, tx)| {
+                    (a.saturating_add(*rx), b.saturating_add(*tx))
+                });
+            row["tabId"] = json!(tabs[0].0);
+            row["tabIds"] = json!(tabs.iter().map(|t| &t.0).collect::<Vec<_>>());
+            row["sleep"] = json!(tabs[0].2);
+            row["netRx"] = json!(rx);
+            row["netTx"] = json!(tx);
+        }
+        for (total, field) in totals.iter_mut().zip(fields) {
+            *total += row[field].as_f64().unwrap_or(0.0);
+        }
+        rows.push(row);
+    }
+    let totals: serde_json::Map<_, _> = fields
+        .iter()
+        .zip(totals)
+        .map(|(field, total)| (field.to_string(), json!(total)))
+        .collect();
+    json!({"rows": rows, "totals": totals})
 }
 
 fn number(value: &Value, key: &str, default: i32) -> i32 {
@@ -955,6 +1623,18 @@ fn position(entry: &Content, bounds: Option<&Rect>, scale: f32) {
     }
 }
 
+fn close_child(browser: &Browser) {
+    if let Some(host) = browser.host() {
+        // shortcut: CEF forwards native child close to the root HWND, remove detachment when child close is fixed upstream
+        unsafe {
+            let window = host.window_handle().0.cast();
+            ShowWindow(window, SW_HIDE);
+            SetParent(window, std::ptr::null_mut());
+        }
+        host.close_browser(1);
+    }
+}
+
 fn split_rects(rect: &Rect, count: usize, layout: &str, ratios: &[f64]) -> Vec<Rect> {
     if count == 0 {
         return Vec::new();
@@ -970,47 +1650,77 @@ fn split_rects(rect: &Rect, count: usize, layout: &str, ratios: &[f64]) -> Vec<R
         })
         .collect();
     let total: f64 = weights.iter().sum();
-    let mut offset = 0;
-    for (i, weight) in weights.iter().enumerate() {
-        if layout == "grid" {
-            let columns = if count > 1 { 2 } else { 1 };
-            let rows = count.div_ceil(columns);
-            let x = (i % columns) as i32 * rect.width / columns as i32;
-            let y = (i / columns) as i32 * rect.height / rows as i32;
-            result.push(Rect {
-                x: rect.x + x,
-                y: rect.y + y,
-                width: rect.width / columns as i32,
-                height: rect.height / rows as i32,
-            });
-        } else {
-            let extent = if layout == "column" {
-                rect.height
-            } else {
-                rect.width
-            };
-            let size = if i == count - 1 {
-                extent - offset
-            } else {
-                (extent as f64 * weight / total).round() as i32
-            };
-            result.push(if layout == "column" {
-                Rect {
-                    x: rect.x,
-                    y: rect.y + offset,
-                    width: rect.width,
-                    height: size,
-                }
-            } else {
-                Rect {
-                    x: rect.x + offset,
-                    y: rect.y,
-                    width: size,
-                    height: rect.height,
-                }
-            });
-            offset += size;
+    if layout == "grid" {
+        if count == 1 {
+            return vec![rect.clone()];
         }
+        let columns = if count == 3 {
+            weights[0] / (weights[0] + weights[1])
+        } else {
+            (weights[0] + weights.get(2).copied().unwrap_or(0.0)) / total
+        };
+        let rows = if count > 2 {
+            (weights[0] + weights[1]) / total
+        } else {
+            1.0
+        };
+        let left = (rect.width as f64 * columns.clamp(0.18, 0.82)).round() as i32;
+        let top = if count > 2 {
+            (rect.height as f64 * rows.clamp(0.18, 0.82)).round() as i32
+        } else {
+            rect.height
+        };
+        return (0..count)
+            .map(|i| {
+                let lower = i >= 2;
+                let full = count == 3 && i == 2;
+                let right = i % 2 != 0;
+                Rect {
+                    x: rect.x + if right { left } else { 0 },
+                    y: rect.y + if lower { top } else { 0 },
+                    width: if full {
+                        rect.width
+                    } else if right {
+                        rect.width - left
+                    } else {
+                        left
+                    },
+                    height: if lower { rect.height - top } else { top },
+                }
+            })
+            .collect();
+    }
+    let mut offset = 0;
+    let mut cumulative = 0.0;
+    for (i, weight) in weights.iter().enumerate() {
+        let extent = if layout == "column" {
+            rect.height
+        } else {
+            rect.width
+        };
+        cumulative += weight;
+        let end = if i == count - 1 {
+            extent
+        } else {
+            (extent as f64 * cumulative / total).round() as i32
+        };
+        let size = end - offset;
+        result.push(if layout == "column" {
+            Rect {
+                x: rect.x,
+                y: rect.y + offset,
+                width: rect.width,
+                height: size,
+            }
+        } else {
+            Rect {
+                x: rect.x + offset,
+                y: rect.y,
+                width: size,
+                height: rect.height,
+            }
+        });
+        offset = end;
     }
     result
 }
@@ -1043,13 +1753,27 @@ wrap_render_process_handler! {
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
             self.router.on_context_created(browser.cloned(), frame.as_deref().cloned(), context.cloned());
             if let Some(frame) = frame {
+                if frame.is_main() != 0 {
+                    if let Some(mut message) = process_message_create(Some(&CefString::from("inertial.pid"))) {
+                        if let Some(args) = message.argument_list() { args.set_int(0, std::process::id() as i32); }
+                        frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+                    }
+                }
                 let url = CefString::from(&frame.url()).to_string();
                 if !url.starts_with("inertial://") {
-                    frame.execute_java_script(Some(&CefString::from("document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href]');if(e.altKey&&a){e.preventDefault();e.stopImmediatePropagation();window.cefQuery({request:JSON.stringify({cmd:'internal.altclick',url:a.href}),onSuccess:()=>{},onFailure:()=>{}})}},true)")), None, 0);
+                    // shortcut: audible tracks <audio>/<video> elements only, add Web Audio detection if background synth pages get frozen
+                    frame.execute_java_script(Some(&CefString::from(PAGE_HOOKS)), None, 0);
                 }
             }
         }
-        fn on_context_released(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) { self.router.on_context_released(browser.cloned(), frame.cloned(), context.cloned()); }
+        fn on_context_released(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
+            if let Some(frame) = frame.as_deref() {
+                if let Some(mut message) = process_message_create(Some(&CefString::from("inertial.frame.closed"))) {
+                    frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+                }
+            }
+            self.router.on_context_released(browser.cloned(), frame.cloned(), context.cloned());
+        }
         fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, process: ProcessId, message: Option<&mut ProcessMessage>) -> i32 { self.router.on_process_message_received(browser.cloned(), frame.cloned(), Some(process), message.cloned()) as i32 }
     }
 }
@@ -1057,15 +1781,22 @@ wrap_render_process_handler! {
 wrap_browser_process_handler! {
     struct BrowserProcess;
     impl BrowserProcessHandler {
+        fn default_client(&self) -> Option<Client> { Some(BrowserClient::new("external".into())) }
         fn on_context_initialized(&self) {
             scheme::register();
             router().add_handler(Arc::new(Bridge), false);
+            CORE.with(|cell| { if let Some(core) = cell.borrow_mut().as_mut() { core.ui_pending = true; } });
             let mut client = BrowserClient::new("ui".into());
             let mut delegate = ContentDelegate::new();
-            let Some(view) = browser_view_create(Some(&mut client), Some(&CefString::from("inertial://ui/index.html")), Some(&BrowserSettings::default()), None, None, Some(&mut delegate)) else { quit_message_loop(); return; };
+            let Some(view) = browser_view_create(Some(&mut client), Some(&CefString::from("inertial://ui/index.html")), Some(&BrowserSettings::default()), None, None, Some(&mut delegate)) else {
+                CORE.with(|cell| { if let Some(core) = cell.borrow_mut().as_mut() { core.ui_pending = false; } });
+                quit_message_loop(); return;
+            };
             CORE.with(|cell| { if let Some(core) = cell.borrow_mut().as_mut() { core.ui = Some(view.clone()); } });
             let mut delegate = MainWindow::new(view);
-            window_create_top_level(Some(&mut delegate));
+            if window_create_top_level(Some(&mut delegate)).is_none() {
+                later(0, |core| core.close_all());
+            }
         }
     }
 }
@@ -1105,17 +1836,15 @@ wrap_window_delegate! {
             }
         }
         fn on_window_closing(&self, _window: Option<&mut Window>) {
-            later(0, |core| {
-                core.closing = true;
-                let _ = core.model.save(&core.data);
-                let ids: Vec<_> = core.content.keys().cloned().collect();
-                for id in ids { core.close_content(&id); }
-            });
+            later(0, |core| core.close_all());
         }
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
-            later(0, |core| { core.closing = true; core.window = None; if core.live_browsers == 0 && core.creating.is_empty() { quit_message_loop(); } });
+            later(0, |core| { core.close_all(); core.window = None; if core.browsers.is_empty() && core.creating.is_empty() && !core.ui_pending { quit_message_loop(); } });
         }
-        fn can_close(&self, _window: Option<&mut Window>) -> i32 { self.ui.browser().and_then(|b| b.host()).map(|h| h.try_close_browser()).unwrap_or(1) }
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            later(0, |core| core.close_all());
+            self.ui.browser().and_then(|b| b.host()).map(|h| h.try_close_browser()).unwrap_or(1)
+        }
         fn window_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
     }
 }
@@ -1126,39 +1855,158 @@ wrap_client! {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(LifeSpan::new(self.id.clone())) }
         fn load_handler(&self) -> Option<LoadHandler> { Some(Loading::new(self.id.clone())) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(Display::new(self.id.clone())) }
-        fn keyboard_handler(&self) -> Option<KeyboardHandler> { Some(Keyboard::new()) }
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> { (self.id != "external").then(Keyboard::new) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(Navigation::new(self.id.clone())) }
-        fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, process: ProcessId, message: Option<&mut ProcessMessage>) -> i32 { router().on_process_message_received(browser.cloned(), frame.cloned(), process, message.cloned()) as i32 }
+        fn download_handler(&self) -> Option<DownloadHandler> { Some(Downloads::new(self.id.clone())) }
+        fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, process: ProcessId, message: Option<&mut ProcessMessage>) -> i32 {
+            if message.as_ref().is_some_and(|message| CefString::from(&message.name()).to_string() == "inertial.frame.closed") {
+                let identifier = browser.as_deref().map(|browser| browser.identifier());
+                let source = frame.as_deref().map(|frame| CefString::from(&frame.identifier()).to_string());
+                let id = self.id.clone();
+                later(0, move |core| {
+                    if core.current_browser(&id, identifier) {
+                        if let (Some(identifier), Some(source)) = (identifier, source) {
+                            core.clear_frame_signals(&id, identifier, Some(&source));
+                            core.changed();
+                        }
+                    }
+                });
+                return 1;
+            }
+            if let Some(pid) = message.as_ref().filter(|m| CefString::from(&m.name()).to_string() == "inertial.pid").map(|m| m.argument_list().map(|a| a.int(0) as u32).unwrap_or(0)) {
+                let id = self.id.clone();
+                later(0, move |core| { if id == "ui" || core.model.tab(&id).is_some() { core.pids.insert(id, pid); } });
+                return 1;
+            }
+            router().on_process_message_received(browser.cloned(), frame.cloned(), process, message.cloned()) as i32
+        }
     }
+}
+
+wrap_resource_request_handler! {
+    struct NetCounter { id: String }
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue { ReturnValue::CONTINUE }
+        fn on_resource_load_complete(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, _response: Option<&mut Response>, _status: UrlrequestStatus, received: i64) {
+            let mut sent = 0u64;
+            if let Some(data) = request.and_then(|r| r.post_data()) {
+                let mut elements = Vec::new();
+                data.elements(Some(&mut elements));
+                sent = elements.iter().flatten().map(|e| e.bytes_count() as u64).sum();
+            }
+            let mut net = NET.lock().unwrap();
+            let entry = net.entry(self.id.clone()).or_default();
+            entry.0 = entry.0.saturating_add(received.max(0) as u64);
+            entry.1 = entry.1.saturating_add(sent);
+        }
+    }
+}
+
+wrap_download_handler! {
+    struct Downloads { id: String }
+    impl DownloadHandler {
+        fn can_download(&self, _browser: Option<&mut Browser>, _url: Option<&CefString>, _method: Option<&CefString>) -> i32 { (self.id != "ui") as i32 }
+        fn on_before_download(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, _name: Option<&CefString>, _callback: Option<&mut BeforeDownloadCallback>) -> i32 {
+            if let Some(item) = item { track_download(&self.id, browser, item); }
+            0
+        }
+        fn on_download_updated(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, _callback: Option<&mut DownloadItemCallback>) {
+            if let Some(item) = item { track_download(&self.id, browser, item); }
+        }
+    }
+}
+
+fn track_download(id: &str, browser: Option<&mut Browser>, item: &DownloadItem) {
+    let id = id.to_owned();
+    let identifier = browser.map(|browser| browser.identifier());
+    let download = item.id();
+    let active = item.is_in_progress() != 0;
+    later(0, move |core| {
+        if !core.current_browser(&id, identifier) || core.model.tab(&id).is_none() {
+            return;
+        }
+        let downloads = core.downloads.entry(id.clone()).or_default();
+        if active {
+            downloads.insert(download);
+        } else {
+            downloads.remove(&download);
+        }
+        if downloads.is_empty() {
+            core.downloads.remove(&id);
+            core.model.downloading.remove(&id);
+        } else {
+            core.model.downloading.insert(id.clone());
+            core.wake_protected(&id);
+        }
+    });
 }
 
 wrap_life_span_handler! {
     struct LifeSpan { id: String }
     impl LifeSpanHandler {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
-            let browser = browser.cloned(); let id = self.id.clone();
+            let Some(browser) = browser.cloned() else { return; }; let id = self.id.clone();
             later(0, move |core| {
-                core.live_browsers += 1;
-                if let Some(browser) = browser { if core.creating.remove(&id) {
-                    if core.closing || core.canceled.remove(&id) || (id != "glance" && core.model.tab(&id).is_none()) {
-                        if let Some(host) = browser.host() { host.close_browser(1); }
+                let identifier = browser.identifier();
+                core.browsers.insert(identifier, browser.clone());
+                if id == "ui" { core.ui_pending = false; }
+                let canceled = core.canceled.remove(&id);
+                if core.creating.remove(&id) {
+                    if core.closing || canceled || (id != "glance" && core.model.tab(&id).is_none()) || (id == "glance" && core.model.state.glance.is_none()) {
+                        core.closing_browsers.insert(identifier);
+                        close_child(&browser);
                     } else {
+                        let url = core.pending_urls.remove(&id);
+                        if let (Some(url), Some(frame)) = (url, browser.main_frame()) {
+                            if CefString::from(&frame.url()).to_string() != url {
+                                frame.load_url(Some(&CefString::from(url.as_str())));
+                            }
+                        }
                         core.content.insert(id, Content { browser, registration: None });
                         let _ = core.sync(); core.changed();
                     }
-                } }
+                } else if core.closing {
+                    core.closing_browsers.insert(identifier);
+                    if let Some(host) = browser.host() { host.close_browser(1); }
+                }
             });
         }
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             router().on_before_close(browser.as_deref().cloned());
             let id = self.id.clone();
+            let Some(identifier) = browser.map(|b| b.identifier()) else { return; };
             later(0, move |core| {
-                core.live_browsers = core.live_browsers.saturating_sub(1);
-                if id == "ui" { core.closing = true; }
-                if core.closing && core.live_browsers == 0 && core.creating.is_empty() { quit_message_loop(); }
+                core.browsers.remove(&identifier);
+                core.page_signals.retain(|(browser, _, _)| *browser != identifier);
+                let requested = core.closing_browsers.remove(&identifier);
+                if core.content.get(&id).is_some_and(|entry| entry.browser.identifier() == identifier) {
+                    core.content.remove(&id);
+                    core.pids.remove(&id);
+                    core.downloads.remove(&id);
+                    core.model.downloading.remove(&id);
+                    core.model.capturing.remove(&id);
+                    core.model.devtools.remove(&id);
+                    core.model.unsaved.remove(&id);
+                    if let Some(tab) = core.model.tab_mut(&id) {
+                        tab.loading = false;
+                        tab.audible = false;
+                        if !requested { tab.sleep = SleepState::Discarded; }
+                    }
+                }
+                if id == "ui" { core.ui = None; core.close_all(); }
+                if core.closing {
+                    if core.browsers.is_empty() && core.creating.is_empty() && !core.ui_pending { quit_message_loop(); }
+                } else {
+                    if core.model.tab(&id).is_some_and(|tab| tab.sleep != SleepState::Discarded) {
+                        let _ = core.ensure(&id);
+                    }
+                    let _ = core.sync();
+                    core.changed();
+                }
             });
         }
         fn on_before_popup(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _popup_id: i32, url: Option<&CefString>, _name: Option<&CefString>, _disposition: WindowOpenDisposition, _gesture: i32, _features: Option<&PopupFeatures>, _window: Option<&mut WindowInfo>, _client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>, _extra: Option<&mut Option<DictionaryValue>>, _no_js: Option<&mut i32>) -> i32 {
+            if self.id == "external" { return 0; }
             let url = url.map(CefString::to_string).unwrap_or_default();
             later(0, move |core| { let _ = core.command(&json!({"cmd":"tab.new","url":url})); }); 1
         }
@@ -1168,9 +2016,22 @@ wrap_life_span_handler! {
 wrap_load_handler! {
     struct Loading { id: String }
     impl LoadHandler {
-        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, loading: i32, _back: i32, _forward: i32) {
+        fn on_loading_state_change(&self, browser: Option<&mut Browser>, loading: i32, _back: i32, _forward: i32) {
             let id = self.id.clone();
-            later(0, move |core| { if let Some(tab) = core.model.tab_mut(&id) { tab.loading = loading != 0; core.changed(); } });
+            let identifier = browser.map(|browser| browser.identifier());
+            later(0, move |core| { if !core.current_browser(&id, identifier) { return; } if let Some(tab) = core.model.tab_mut(&id) { tab.loading = loading != 0; core.changed(); } });
+        }
+        fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition: TransitionType) {
+            let main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
+            let source = frame.as_deref().map(|frame| CefString::from(&frame.identifier()).to_string());
+            let id = self.id.clone();
+            let identifier = browser.map(|browser| browser.identifier());
+            later(0, move |core| {
+                if !core.current_browser(&id, identifier) { return; }
+                if let Some(identifier) = identifier {
+                    core.clear_frame_signals(&id, identifier, if main { None } else { source.as_deref() });
+                }
+            });
         }
         fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
             if self.id == "ui" && frame.as_ref().is_some_and(|f| f.is_main() != 0) {
@@ -1183,22 +2044,31 @@ wrap_load_handler! {
 wrap_display_handler! {
     struct Display { id: String }
     impl DisplayHandler {
-        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+        fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             let title = title.map(CefString::to_string).unwrap_or_default(); let id = self.id.clone();
+            let identifier = browser.map(|browser| browser.identifier());
             later(0, move |core| {
+                if !core.current_browser(&id, identifier) { return; }
                 if id == "glance" { if let Some(glance) = &mut core.model.state.glance { glance.title = title; } }
                 else if let Some(tab) = core.model.tab_mut(&id) { tab.title = title; }
                 core.changed();
             });
         }
-        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
+        fn on_address_change(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
             if !frame.is_some_and(|f| f.is_main() != 0) { return; }
             let url = url.map(CefString::to_string).unwrap_or_default(); let id = self.id.clone();
-            later(0, move |core| { if let Some(tab) = core.model.tab_mut(&id) { tab.url = url; core.changed(); } });
+            let identifier = browser.map(|browser| browser.identifier());
+            later(0, move |core| { if !core.current_browser(&id, identifier) { return; } if let Some(tab) = core.model.tab_mut(&id) { tab.url = url; core.changed(); } });
         }
-        fn on_favicon_urlchange(&self, _browser: Option<&mut Browser>, urls: Option<&mut CefStringList>) {
+        fn on_media_access_change(&self, browser: Option<&mut Browser>, video: i32, audio: i32) {
+            let id = self.id.clone();
+            let identifier = browser.map(|browser| browser.identifier());
+            later(0, move |core| { if !core.current_browser(&id, identifier) { return; } if video != 0 || audio != 0 { core.model.capturing.insert(id.clone()); core.wake_protected(&id); } else { core.model.capturing.remove(&id); } });
+        }
+        fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, urls: Option<&mut CefStringList>) {
             let icon = urls.and_then(|urls| urls.clone().into_iter().next()).map(|s| s.to_string()).unwrap_or_default(); let id = self.id.clone();
-            later(0, move |core| { if let Some(tab) = core.model.tab_mut(&id) { tab.favicon = icon; core.changed(); } });
+            let identifier = browser.map(|browser| browser.identifier());
+            later(0, move |core| { if !core.current_browser(&id, identifier) { return; } if let Some(tab) = core.model.tab_mut(&id) { tab.favicon = icon; core.changed(); } });
         }
     }
 }
@@ -1228,7 +2098,15 @@ wrap_request_handler! {
             }
             router().on_before_browse(browser.cloned(), frame.cloned()); 0
         }
-        fn on_render_process_terminated(&self, browser: Option<&mut Browser>, _status: TerminationStatus, _code: i32, _error: Option<&CefString>) { router().on_render_process_terminated(browser.cloned()); }
+        fn on_render_process_terminated(&self, browser: Option<&mut Browser>, _status: TerminationStatus, _code: i32, _error: Option<&CefString>) {
+            router().on_render_process_terminated(browser.cloned());
+            let id = self.id.clone();
+            later(0, move |core| { core.pids.remove(&id); });
+        }
+        fn resource_request_handler(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _request: Option<&mut Request>, _navigation: i32, _download: i32, _initiator: Option<&CefString>, _disable: Option<&mut i32>) -> Option<ResourceRequestHandler> {
+            // shortcut: per-tab network counts completed response bodies and upload bodies only, switch to CDP Network events if streaming or header bytes matter
+            (self.id != "ui").then(|| NetCounter::new(self.id.clone()))
+        }
         fn on_open_urlfrom_tab(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, url: Option<&CefString>, _disposition: WindowOpenDisposition, _gesture: i32) -> i32 {
             let url = url.map(CefString::to_string).unwrap_or_default();
             later(0, move |core| { let _ = core.command(&json!({"cmd":"tab.new","url":url})); }); 1
@@ -1255,14 +2133,15 @@ pub fn run() -> Result<(), String> {
     };
     let data = platform::data_dir();
     std::fs::create_dir_all(data.join("profile")).map_err(|e| e.to_string())?;
-    let model = Model::load(&data);
+    let mut model = Model::load(&data);
+    if std::env::var_os("INERTIAL_AGENT").is_some_and(|value| value == "1") {
+        model.state.agent_enabled = true;
+    }
     if let Some(paths) = model.state.settings["unpackedExtensions"].as_array() {
         *extensions.lock().unwrap() = paths
             .iter()
             .filter_map(Value::as_str)
-            .filter(|path| {
-                std::path::Path::new(path).join("manifest.json").is_file() && !path.contains(',')
-            })
+            .filter(|path| !path.is_empty() && !path.contains(','))
             .map(str::to_owned)
             .collect();
     }
@@ -1288,12 +2167,13 @@ pub fn run() -> Result<(), String> {
     run_message_loop();
     CORE.with(|cell| {
         if let Some(core) = cell.borrow_mut().as_mut() {
-            core.enabled.store(false, Ordering::Release);
-            core.pipe.take();
+            core.stop_services();
             let _ = core.model.save(&core.data);
+            core.save_history();
         }
         *cell.borrow_mut() = None;
     });
+    STOPPED.store(true, Ordering::Release);
     shutdown();
     Ok(())
 }
@@ -1302,11 +2182,130 @@ pub fn run() -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn bridge_restricts_internal_commands_to_their_browser_and_frame() {
+        assert!(bridge_allowed("internal.painted", true, true, true, false));
+        assert!(!bridge_allowed("internal.painted", false, true, true, true));
+        assert!(bridge_allowed("internal.form", false, false, false, true));
+        assert!(!bridge_allowed("internal.form", true, true, false, false));
+        assert!(bridge_allowed("internal.form", false, false, true, true));
+        assert!(!bridge_allowed("internal.form", false, false, true, false));
+        assert!(bridge_allowed("taskmgr.kill", false, true, true, true));
+        assert!(!bridge_allowed("taskmgr.kill", false, false, true, true));
+        assert!(!bridge_allowed("tab.close", true, true, false, false));
+    }
+    #[test]
+    fn deferred_agent_command_does_not_survive_reenable() {
+        let mut core = Core::new(Model::default(), PathBuf::new());
+        core.model.state.agent_enabled = true;
+        core.agent_generation = 3;
+        let tabs = core.model.state.tabs.len();
+        let (tx, rx) = mpsc::channel();
+        core.agent_dispatch(
+            AgentRequest {
+                token: String::new(),
+                cmd: "open".into(),
+                args: serde_json::from_value(json!({"url":"https://example.com"})).unwrap(),
+            },
+            tx,
+            std::time::Instant::now() + Duration::from_secs(1),
+            1,
+        );
+        assert_eq!(
+            rx.recv().unwrap().error.as_deref(),
+            Some("agent control is off")
+        );
+        assert_eq!(core.model.state.tabs.len(), tabs);
+    }
+
+    #[test]
+    fn grid_ratios_resize_without_losing_pixels() {
+        let rect = Rect {
+            x: 200,
+            y: 40,
+            width: 1001,
+            height: 701,
+        };
+        let equal = split_rects(&rect, 4, "grid", &[1.0; 4]);
+        let parts = split_rects(&rect, 4, "grid", &[0.3, 0.1, 0.3, 0.3]);
+        assert!(parts[0].width > equal[0].width);
+        assert!(parts[0].height < equal[0].height);
+        assert_eq!(parts[0].width + parts[1].width, rect.width);
+        assert_eq!(parts[0].height + parts[2].height, rect.height);
+        assert_eq!(parts[3].x + parts[3].width, rect.x + rect.width);
+        assert_eq!(parts[3].y + parts[3].height, rect.y + rect.height);
+        let three = split_rects(&rect, 3, "grid", &[1.0, 2.0, 3.0]);
+        assert_eq!(three[2].width, rect.width);
+        assert_eq!(
+            three.iter().map(|r| r.width * r.height).sum::<i32>(),
+            rect.width * rect.height
+        );
+    }
+    #[test]
     fn retries_only_navigation_context_failures() {
-        assert!(navigation_context_lost(&json!({"code":-32000,"message":"Execution context was destroyed during navigation"})));
-        assert!(navigation_context_lost(&json!({"code":-32000,"message":"Cannot find context with specified id"})));
-        assert!(!navigation_context_lost(&json!({"code":-32000,"message":"Permission denied"})));
-        assert!(!navigation_context_lost(&json!({"exceptionDetails":{"text":"ReferenceError"}})));
+        assert!(navigation_context_lost(
+            &json!({"code":-32000,"message":"Execution context was destroyed during navigation"})
+        ));
+        assert!(navigation_context_lost(
+            &json!({"code":-32000,"message":"Cannot find context with specified id"})
+        ));
+        assert!(!navigation_context_lost(
+            &json!({"code":-32000,"message":"Permission denied"})
+        ));
+        assert!(!navigation_context_lost(
+            &json!({"exceptionDetails":{"text":"ReferenceError"}})
+        ));
+    }
+    #[test]
+    fn task_snapshot_groups_tabs_by_renderer_and_counts_each_pid_once() {
+        let sample = |pid, private_bytes| ProcSample {
+            pid,
+            private_bytes,
+            cpu_pct: 1.5,
+            ..Default::default()
+        };
+        let metrics = Metrics {
+            children: vec![
+                (20, "x.exe --type=gpu-process".into()),
+                (30, "x.exe --type=renderer".into()),
+                (40, "x.exe --type=renderer".into()),
+                (50, "x.exe --type=renderer --extension-process".into()),
+            ],
+            samples: [
+                sample(10, 1),
+                sample(20, 2),
+                sample(30, 4),
+                sample(40, 8),
+                sample(50, 16),
+            ]
+            .into_iter()
+            .map(|s| (s.pid, s))
+            .collect(),
+            system: SystemSample::default(),
+            net: [("a".to_string(), (100, 1)), ("b".to_string(), (50, 2))].into(),
+        };
+        let owners = [(
+            40,
+            vec![
+                ("a".to_string(), "A".to_string(), SleepState::Live),
+                ("b".to_string(), "B".to_string(), SleepState::Throttled),
+            ],
+        )]
+        .into();
+        let snap = task_snapshot(10, &metrics, &owners, Some(30));
+        let rows = snap["rows"].as_array().unwrap();
+        let kinds: Vec<_> = rows.iter().map(|r| r["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["browser", "gpu", "ui", "tab", "extension"]);
+        assert_eq!(rows[3]["tabId"], "a");
+        assert_eq!(rows[3]["tabIds"], json!(["a", "b"]));
+        assert_eq!(rows[3]["name"], "A, B");
+        assert_eq!(rows[3]["sleep"], "live");
+        assert_eq!(
+            (rows[3]["netRx"].as_u64(), rows[3]["netTx"].as_u64()),
+            (Some(150), Some(3))
+        );
+        assert_eq!(snap["totals"]["privateBytes"].as_f64(), Some(31.0));
+        assert_eq!(snap["totals"]["cpu"].as_f64(), Some(7.5));
+        assert!(rows[2].get("tabId").is_none());
     }
     #[test]
     fn splits_fill_content() {

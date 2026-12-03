@@ -7,7 +7,7 @@ mod platform;
 mod runtime;
 mod scheme;
 mod sleep_hooks;
-mod sleep_types;
+mod watchers;
 
 fn main() {
     if let Err(error) = runtime::run() {

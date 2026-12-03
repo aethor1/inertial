@@ -47,8 +47,7 @@ pub struct SystemSample {
 struct Prev {
     created: u64,
     cpu: u64,
-    read: u64,
-    write: u64,
+    io: Option<(u64, u64)>,
     at: Instant,
 }
 
@@ -79,6 +78,13 @@ fn open(pid: u32) -> Option<Handle> {
 
 fn ticks(f: FILETIME) -> u64 {
     (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
+}
+
+fn created(pid: u32) -> Option<u64> {
+    let h = open(pid)?;
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) }.ok()?;
+    Some(ticks(c))
 }
 
 fn pid_of(instance: &str) -> Option<u32> {
@@ -205,26 +211,33 @@ impl Sampler {
                 let (mut c, mut e, mut k, mut u) = Default::default();
                 let mut io = IO_COUNTERS::default();
                 let mut mem = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
-                unsafe {
-                    let _ = GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u);
+                let (times_ok, io_ok) = unsafe {
                     if GetProcessMemoryInfo(h.0, &mut mem as *mut _ as *mut PROCESS_MEMORY_COUNTERS, mem.cb).is_ok() {
                         s.working_set = mem.WorkingSetSize as u64;
                         s.private_bytes = mem.PrivateUsage as u64;
                     }
-                    let _ = GetProcessIoCounters(h.0, &mut io);
-                }
-                let created = ticks(c);
-                let cpu = ticks(k) + ticks(u);
-                s.uptime_secs = now.saturating_sub(created) / 10_000_000;
-                if let Some(p) = self.prev.get(&pid).filter(|p| p.created == created) {
-                    let wall = at.duration_since(p.at).as_secs_f64();
-                    if wall > 0.0 {
-                        s.cpu_pct = (cpu.saturating_sub(p.cpu) as f64 / 1e5 / wall / self.cores).clamp(0.0, 100.0) as f32;
-                        s.io_read_bps = (io.ReadTransferCount.saturating_sub(p.read) as f64 / wall) as u64;
-                        s.io_write_bps = (io.WriteTransferCount.saturating_sub(p.write) as f64 / wall) as u64;
+                    (
+                        GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u).is_ok(),
+                        GetProcessIoCounters(h.0, &mut io).is_ok(),
+                    )
+                };
+                if times_ok {
+                    let created = ticks(c);
+                    let cpu = ticks(k) + ticks(u);
+                    let io = io_ok.then_some((io.ReadTransferCount, io.WriteTransferCount));
+                    s.uptime_secs = now.saturating_sub(created) / 10_000_000;
+                    if let Some(p) = self.prev.get(&pid).filter(|p| p.created == created) {
+                        let wall = at.duration_since(p.at).as_secs_f64();
+                        if wall > 0.0 {
+                            s.cpu_pct = (cpu.saturating_sub(p.cpu) as f64 / 1e5 / wall / self.cores).clamp(0.0, 100.0) as f32;
+                            if let (Some((r, w)), Some((pr, pw))) = (io, p.io) {
+                                s.io_read_bps = (r.saturating_sub(pr) as f64 / wall) as u64;
+                                s.io_write_bps = (w.saturating_sub(pw) as f64 / wall) as u64;
+                            }
+                        }
                     }
+                    prev.insert(pid, Prev { created, cpu, io, at });
                 }
-                prev.insert(pid, Prev { created, cpu, read: io.ReadTransferCount, write: io.WriteTransferCount, at });
             }
             out.push(s);
         }
@@ -244,19 +257,21 @@ impl Sampler {
                 ok = Process32NextW(snap.0, &mut e).is_ok();
             }
         }
-        // shortcut: ppid match ignores pid reuse by a dead parent, compare creation times if stray processes show up
-        let mut found = vec![root];
+        let Some(root_created) = created(root) else { return Vec::new() };
+        let mut found = vec![(root, root_created)];
         let mut i = 0;
         while i < found.len() {
-            let parent = found[i];
+            let (parent, parent_created) = found[i];
             for &(pid, ppid) in &procs {
-                if ppid == parent && !found.contains(&pid) {
-                    found.push(pid);
+                if ppid == parent && !found.iter().any(|f| f.0 == pid) {
+                    if let Some(c) = created(pid).filter(|&c| c >= parent_created) {
+                        found.push((pid, c));
+                    }
                 }
             }
             i += 1;
         }
-        found.into_iter().skip(1).map(|pid| (pid, cmdline(pid).unwrap_or_default())).collect()
+        found.into_iter().skip(1).map(|(pid, _)| (pid, cmdline(pid).unwrap_or_default())).collect()
     }
 
     pub fn system() -> SystemSample {
@@ -341,6 +356,9 @@ mod tests {
             .spawn()
             .unwrap();
         let kids = Sampler::children_of(std::process::id());
+        let me = created(std::process::id()).unwrap();
+        assert!(kids.iter().all(|(pid, _)| created(*pid).is_none_or(|c| c >= me)));
+        assert!(Sampler::children_of(u32::MAX - 3).is_empty());
         child.kill().unwrap();
         child.wait().unwrap();
         let (_, cmd) = kids.iter().find(|(pid, _)| *pid == child.id()).expect("child listed");

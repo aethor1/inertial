@@ -1,9 +1,15 @@
-use crate::{
-    model::{now_ms, Model},
-    sleep_types::{Action, SleepState, Snapshot, System, TabSignals},
-};
+use crate::model::{now_ms, Model};
+use inertial_sleep::{Action, SleepState, Snapshot, System, TabSignals};
 
-pub fn gather_signals(model: &Model, system: System) -> Snapshot {
+pub fn host_of(url: &str) -> String {
+    url.split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("").to_string())
+        .unwrap_or_default()
+}
+
+pub fn gather_signals(host: &mut impl SleepHost, system: System) -> Snapshot {
+    host.refresh_signals();
+    let model = host.model();
     let now = now_ms();
     Snapshot {
         now_secs: now / 1000,
@@ -25,9 +31,9 @@ pub fn gather_signals(model: &Model, system: System) -> Snapshot {
                 essential: model.state.essentials.iter().any(|e| e.url == tab.url),
                 workspace_active: model.state.active_workspace == tab.workspace,
                 audible: tab.audible,
-                capturing_media: false,
-                has_unsaved_form: false,
-                downloading: false,
+                capturing_media: model.capturing.contains(&tab.id),
+                has_unsaved_form: model.unsaved.contains(&tab.id),
+                downloading: model.downloading.contains(&tab.id),
                 has_devtools: model.devtools.contains(&tab.id),
                 agent_owned: model.agent_owned.contains(&tab.id),
                 idle_secs: now.saturating_sub(tab.last_active) / 1000,
@@ -37,17 +43,14 @@ pub fn gather_signals(model: &Model, system: System) -> Snapshot {
                 private_bytes: 0,
                 gpu_bytes: 0,
                 net_bytes_per_sec: 0,
-                host: tab
-                    .url
-                    .split_once("://")
-                    .map(|(_, rest)| rest.split('/').next().unwrap_or("").to_string())
-                    .unwrap_or_default(),
+                host: host_of(&tab.url),
             })
             .collect(),
     }
 }
 
 pub trait SleepHost {
+    fn refresh_signals(&mut self) {}
     fn model(&self) -> &Model;
     fn model_mut(&mut self) -> &mut Model;
     fn set_hidden(&mut self, id: &str, hidden: bool) -> Result<(), String>;
@@ -57,6 +60,7 @@ pub trait SleepHost {
 }
 
 pub fn apply(host: &mut impl SleepHost, action: Action) -> Result<(), String> {
+    host.refresh_signals();
     let (id, next) = match action {
         Action::Throttle(id) => (id, SleepState::Throttled),
         Action::Freeze(id) => (id, SleepState::Frozen),
@@ -74,6 +78,9 @@ pub fn apply(host: &mut impl SleepHost, action: Action) -> Result<(), String> {
                 .as_ref()
                 .is_some_and(|split| split.tab_ids.contains(&id))
             || tab.audible
+            || model.capturing.contains(&id)
+            || model.unsaved.contains(&id)
+            || model.downloading.contains(&id)
             || model.agent_owned.contains(&id)
             || model.devtools.contains(&id))
     {
@@ -121,8 +128,6 @@ pub fn apply(host: &mut impl SleepHost, action: Action) -> Result<(), String> {
     Ok(())
 }
 
-// shortcut: no automatic policy runs yet, plug in inertial-sleep Policy when the independent crate is integrated
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +144,7 @@ mod tests {
     struct Host {
         model: Model,
         calls: Vec<Call>,
+        fresh_devtools: Option<String>,
     }
 
     impl Host {
@@ -150,6 +156,7 @@ mod tests {
                 Self {
                     model,
                     calls: vec![],
+                    fresh_devtools: None,
                 },
                 id,
             )
@@ -157,6 +164,11 @@ mod tests {
     }
 
     impl SleepHost for Host {
+        fn refresh_signals(&mut self) {
+            if let Some(id) = &self.fresh_devtools {
+                self.model.devtools.insert(id.clone());
+            }
+        }
         fn model(&self) -> &Model {
             &self.model
         }
@@ -227,7 +239,16 @@ mod tests {
 
     #[test]
     fn protected_tabs_do_not_receive_sleep_actions() {
-        for protection in ["active", "split", "agent", "audible", "devtools"] {
+        for protection in [
+            "active",
+            "split",
+            "agent",
+            "audible",
+            "devtools",
+            "capturing",
+            "unsaved",
+            "downloading",
+        ] {
             for tier in 0..3 {
                 let (mut host, background) = Host::background_tab();
                 let id = if protection == "active" {
@@ -250,6 +271,15 @@ mod tests {
                     "devtools" => {
                         host.model.devtools.insert(id.clone());
                     }
+                    "capturing" => {
+                        host.model.capturing.insert(id.clone());
+                    }
+                    "unsaved" => {
+                        host.model.unsaved.insert(id.clone());
+                    }
+                    "downloading" => {
+                        host.model.downloading.insert(id.clone());
+                    }
                     _ => {}
                 }
                 let action = match tier {
@@ -266,6 +296,65 @@ mod tests {
                 assert_eq!(host.model.tab(&id).unwrap().sleep, SleepState::Live);
             }
         }
+    }
+
+    #[test]
+    fn fresh_host_state_is_read_before_gathering_and_sleeping() {
+        let (mut host, id) = Host::background_tab();
+        host.fresh_devtools = Some(id.clone());
+        assert!(apply(&mut host, Action::Discard(id.clone())).is_err());
+        assert!(host.calls.is_empty());
+        host.model.devtools.clear();
+        let snapshot = gather_signals(
+            &mut host,
+            System {
+                on_battery: false,
+                battery_saver: false,
+                battery_pct: None,
+                mem_load_pct: 0,
+                avail_phys_bytes: 0,
+                total_phys_bytes: 0,
+            },
+        );
+        assert!(
+            snapshot
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .unwrap()
+                .has_devtools
+        );
+    }
+
+    #[test]
+    fn ui_view_is_never_a_sleep_target() {
+        let (mut host, _) = Host::background_tab();
+        assert_eq!(
+            apply(&mut host, Action::Discard("ui".into())),
+            Err("unknown tab".into())
+        );
+        assert!(host.calls.is_empty());
+    }
+
+    #[test]
+    fn snapshot_includes_transient_protections() {
+        let (mut host, id) = Host::background_tab();
+        host.model.capturing.insert(id.clone());
+        host.model.unsaved.insert(id.clone());
+        host.model.downloading.insert(id.clone());
+        let snapshot = gather_signals(
+            &mut host,
+            System {
+                on_battery: false,
+                battery_saver: false,
+                battery_pct: None,
+                mem_load_pct: 0,
+                avail_phys_bytes: 0,
+                total_phys_bytes: 0,
+            },
+        );
+        let signal = snapshot.tabs.iter().find(|tab| tab.id == id).unwrap();
+        assert!(signal.capturing_media && signal.has_unsaved_form && signal.downloading);
     }
 
     #[test]
@@ -291,7 +380,7 @@ mod tests {
         tab.sleep = SleepState::Frozen;
         tab.last_active = now_ms().saturating_sub(25_000);
         let snapshot = gather_signals(
-            &host.model,
+            &mut host,
             System {
                 on_battery: true,
                 battery_saver: true,

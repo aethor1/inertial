@@ -1,9 +1,10 @@
-use crate::sleep_types::SleepState;
-use serde::{Deserialize, Serialize, Serializer};
+use inertial_sleep::SleepState;
+use serde::{de::DeserializeOwned, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -123,7 +124,12 @@ pub struct Model {
     pub state: State,
     pub agent_owned: HashSet<String>,
     pub devtools: HashSet<String>,
+    pub capturing: HashSet<String>,
+    pub unsaved: HashSet<String>,
+    pub downloading: HashSet<String>,
     pub closed: Vec<Tab>,
+    session_writable: bool,
+    settings_writable: bool,
 }
 
 pub fn now_ms() -> u64 {
@@ -156,10 +162,71 @@ fn boolean(value: &Value, key: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("missing or invalid {key}"))
 }
 
-fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec(value)?)?;
-    fs::rename(tmp, path)
+pub(crate) fn atomic_json(path: &Path, value: &Value) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}", id("tmp")));
+    let tmp = std::path::PathBuf::from(name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+            let source: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            if unsafe {
+                MoveFileExW(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn quarantine(path: &Path) -> io::Result<()> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".corrupt-{}", id("recovery")));
+    fs::rename(path, std::path::PathBuf::from(name))
+}
+
+pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(Some(value)),
+        Err(_) => {
+            quarantine(path)?;
+            Ok(None)
+        }
+    }
 }
 
 impl Default for Model {
@@ -185,7 +252,12 @@ impl Default for Model {
             },
             agent_owned: HashSet::new(),
             devtools: HashSet::new(),
+            capturing: HashSet::new(),
+            unsaved: HashSet::new(),
+            downloading: HashSet::new(),
             closed: vec![],
+            session_writable: true,
+            settings_writable: true,
         };
         model.ensure_agents();
         let id = model.new_tab("https://www.google.com", "home", false);
@@ -196,16 +268,36 @@ impl Default for Model {
 
 impl Model {
     pub fn load(dir: &Path) -> Self {
-        let mut model = fs::read(dir.join("session.json"))
+        let path = dir.join("session.json");
+        let loaded = load_json::<State>(&path).and_then(|state| {
+            if state.as_ref().is_some_and(|state| !valid_state(state)) {
+                quarantine(&path)?;
+                Ok(None)
+            } else {
+                Ok(state)
+            }
+        });
+        let session_writable = loaded.is_ok();
+        if let Err(error) = &loaded {
+            eprintln!("load session: {error}");
+        }
+        let mut model = loaded
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok())
+            .flatten()
             .map(|state| Self {
                 state,
                 agent_owned: HashSet::new(),
                 devtools: HashSet::new(),
+                capturing: HashSet::new(),
+                unsaved: HashSet::new(),
+                downloading: HashSet::new(),
                 closed: vec![],
+                session_writable: true,
+                settings_writable: false,
             })
             .unwrap_or_default();
+        model.session_writable = session_writable;
+        model.settings_writable = false;
         model.ensure_agents();
         if !model
             .state
@@ -256,23 +348,26 @@ impl Model {
         }
         model.state.split = None;
         model.state.glance = None;
-        if let Some(settings) = fs::read(dir.join("settings.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .filter(Value::is_object)
-        {
-            model.state.settings = settings;
-        }
         if !model.state.settings.is_object() {
             model.state.settings = json!({});
         }
-        model.state.agent_enabled = model
+        model
+    }
+
+    pub fn load_settings(&mut self, dir: &Path) -> io::Result<()> {
+        self.settings_writable = false;
+        self.state.settings =
+            load_json::<serde_json::Map<String, Value>>(&dir.join("settings.json"))?
+                .map(Value::Object)
+                .unwrap_or_else(|| json!({}));
+        self.settings_writable = true;
+        self.state.agent_enabled = self
             .state
             .settings
             .get("agentEnabled")
             .and_then(Value::as_bool)
-            .unwrap_or(model.state.agent_enabled);
-        model
+            .unwrap_or(false);
+        Ok(())
     }
 
     fn ensure_agents(&mut self) {
@@ -287,6 +382,11 @@ impl Model {
     }
 
     pub fn save(&self, dir: &Path) -> io::Result<()> {
+        if !self.session_writable {
+            return Err(io::Error::other(
+                "session recovery failed; original file preserved",
+            ));
+        }
         fs::create_dir_all(dir)?;
         let mut value = serde_json::to_value(&self.state)?;
         if let Some(tabs) = value.get_mut("tabs").and_then(Value::as_array_mut) {
@@ -307,9 +407,12 @@ impl Model {
         value["split"] = Value::Null;
         value["glance"] = Value::Null;
         atomic_json(&dir.join("session.json"), &value)?;
-        let mut settings = self.state.settings.clone();
-        settings["agentEnabled"] = json!(self.state.agent_enabled);
-        atomic_json(&dir.join("settings.json"), &settings)
+        if self.settings_writable {
+            let mut settings = self.state.settings.clone();
+            settings["agentEnabled"] = json!(self.state.agent_enabled);
+            atomic_json(&dir.join("settings.json"), &settings)?;
+        }
+        Ok(())
     }
 
     pub fn tab(&self, id: &str) -> Option<&Tab> {
@@ -373,6 +476,9 @@ impl Model {
         let tab = self.state.tabs.remove(index);
         let agent = self.agent_owned.remove(tab_id);
         self.devtools.remove(tab_id);
+        self.capturing.remove(tab_id);
+        self.unsaved.remove(tab_id);
+        self.downloading.remove(tab_id);
         if !agent {
             self.closed.push(tab);
             if self.closed.len() > 30 {
@@ -485,6 +591,10 @@ impl Model {
             "tab.move" => {
                 let id = string(request, "id")?;
                 let current = self.tab(id).ok_or("unknown tab")?;
+                if current.workspace == AGENTS {
+                    return Err("hidden workspace".into());
+                }
+                let previous_workspace = current.workspace.clone();
                 let workspace = request
                     .get("workspace")
                     .and_then(Value::as_str)
@@ -524,6 +634,15 @@ impl Model {
                     .map(|(n, _)| n)
                     .unwrap_or(self.state.tabs.len());
                 self.state.tabs.insert(dest, tab);
+                if previous_workspace != workspace
+                    && self
+                        .state
+                        .split
+                        .as_ref()
+                        .is_some_and(|split| split.tab_ids.iter().any(|tab| tab == id))
+                {
+                    self.state.split = None;
+                }
                 if self.state.active_tab.as_deref() == Some(id) {
                     self.activate(id)?;
                 }
@@ -732,7 +851,14 @@ impl Model {
                     return Err("invalid ratios".into());
                 }
                 let sum: f64 = ratios.iter().sum();
-                split.ratios = ratios.into_iter().map(|r| r / sum).collect();
+                if !sum.is_finite() {
+                    return Err("invalid ratios".into());
+                }
+                let ratios: Vec<_> = ratios.into_iter().map(|r| r / sum).collect();
+                if ratios.iter().any(|r| *r <= 0.0) {
+                    return Err("invalid ratios".into());
+                }
+                split.ratios = ratios;
             }
             "glance.open" => {
                 self.state.glance = Some(Glance {
@@ -791,6 +917,43 @@ impl Model {
         }
         Ok(())
     }
+}
+
+fn valid_state(state: &State) -> bool {
+    let workspaces: HashSet<_> = state.workspaces.iter().map(|w| w.id.as_str()).collect();
+    let tabs: HashSet<_> = state.tabs.iter().map(|t| t.id.as_str()).collect();
+    let folders: HashSet<_> = state.folders.iter().map(|f| f.id.as_str()).collect();
+    workspaces.len() == state.workspaces.len()
+        && state.settings.is_object()
+        && !workspaces.contains("")
+        && state
+            .workspaces
+            .iter()
+            .all(|w| validate_theme(&w.theme).is_ok())
+        && tabs.len() == state.tabs.len()
+        && !tabs
+            .iter()
+            .any(|id| ["", "ui", "glance", "external"].contains(id))
+        && folders.len() == state.folders.len()
+        && !folders.contains("")
+        && state.tabs.iter().all(|tab| {
+            workspaces.contains(tab.workspace.as_str())
+                && tab.folder.as_ref().is_none_or(|id| {
+                    state
+                        .folders
+                        .iter()
+                        .any(|f| &f.id == id && f.workspace == tab.workspace)
+                })
+        })
+        && state.folders.iter().all(|folder| {
+            workspaces.contains(folder.workspace.as_str())
+                && folder.parent.as_ref().is_none_or(|id| {
+                    id != &folder.id
+                        && state.folders.iter().any(|f| {
+                            &f.id == id && f.workspace == folder.workspace && f.parent.is_none()
+                        })
+                })
+        })
 }
 
 fn validate_theme(theme: &Theme) -> Result<(), String> {
@@ -857,5 +1020,110 @@ mod tests {
             .is_err());
         let value = serde_json::to_value(&model.state).unwrap();
         assert_eq!(value["workspaces"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn atomic_store_replaces_and_cleans_failed_writes() {
+        let dir = std::env::temp_dir().join(id("inertial-atomic-test"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        atomic_json(&path, &json!({"revision": 1})).unwrap();
+        atomic_json(&path, &json!({"revision": 2})).unwrap();
+        assert_eq!(
+            load_json::<Value>(&path).unwrap(),
+            Some(json!({"revision": 2}))
+        );
+        let blocked = dir.join("blocked.json");
+        fs::create_dir(&blocked).unwrap();
+        assert!(atomic_json(&blocked, &json!({})).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_preserves_corrupt_files_and_defaults_missing_or_empty() {
+        let dir = std::env::temp_dir().join(id("inertial-recovery-test"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        assert!(load_json::<State>(&path).unwrap().is_none());
+        fs::write(&path, b" \n\t").unwrap();
+        assert!(load_json::<State>(&path).unwrap().is_none());
+        fs::write(&path, b"{broken").unwrap();
+        let mut model = Model::load(&dir);
+        assert!(model.state.active_tab.is_some());
+        let backup = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert!(backup
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("session.json.corrupt-"));
+        assert_eq!(fs::read(backup).unwrap(), b"{broken");
+        fs::write(dir.join("settings.json"), b"null").unwrap();
+        model.save(&dir).unwrap();
+        assert_eq!(fs::read(dir.join("settings.json")).unwrap(), b"null");
+        model.load_settings(&dir).unwrap();
+        assert!(model.state.settings.is_object());
+        model.save(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_failure_does_not_overwrite_session() {
+        let dir = std::env::temp_dir().join(id("inertial-unreadable-test"));
+        fs::create_dir_all(dir.join("session.json")).unwrap();
+        let model = Model::load(&dir);
+        assert!(model.save(&dir).is_err());
+        assert!(dir.join("session.json").is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loaded_browser_ids_cannot_collide_with_shell_views() {
+        let dir = std::env::temp_dir().join(id("inertial-id-test"));
+        fs::create_dir_all(&dir).unwrap();
+        let mut model = Model::default();
+        model.state.tabs[0].id = "ui".into();
+        atomic_json(
+            &dir.join("session.json"),
+            &serde_json::to_value(&model.state).unwrap(),
+        )
+        .unwrap();
+        assert!(Model::load(&dir).tab("ui").is_none());
+        assert!(fs::read_dir(&dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("session.json.corrupt-")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn split_rejects_overflow_and_clears_when_a_member_moves_workspace() {
+        let mut model = Model::default();
+        let first = model.state.active_tab.clone().unwrap();
+        let second = model.new_tab("https://example.com", "home", false);
+        model
+            .command(&json!({"cmd":"split.open","tabIds":[first,second]}))
+            .unwrap();
+        assert!(model
+            .command(&json!({"cmd":"split.resize","ratios":[1e308,1e308]}))
+            .is_err());
+        assert!(model
+            .command(&json!({"cmd":"split.resize","ratios":[1e-300,1e300]}))
+            .is_err());
+        assert_eq!(model.state.split.as_ref().unwrap().ratios, [0.5, 0.5]);
+        model
+            .command(&json!({"cmd":"workspace.create","name":"Other"}))
+            .unwrap();
+        let other = model.state.active_workspace.clone();
+        model.switch_workspace("home").unwrap();
+        model
+            .command(&json!({"cmd":"split.open","tabIds":[first,second]}))
+            .unwrap();
+        model
+            .command(&json!({"cmd":"tab.move","id":second,"workspace":other,"index":0}))
+            .unwrap();
+        assert!(model.state.split.is_none());
     }
 }

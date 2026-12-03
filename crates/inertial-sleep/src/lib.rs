@@ -156,7 +156,7 @@ impl History {
         }
         let h = self.hosts.entry(host.to_string()).or_default();
         let first = h.last_seen == 0;
-        if first || now >= h.last_seen + MIN_GAP_SECS {
+        if first || now >= h.last_seen.saturating_add(MIN_GAP_SECS) {
             if !first {
                 h.gaps.push(now - h.last_seen);
                 if h.gaps.len() > MAX_GAPS {
@@ -167,7 +167,7 @@ impl History {
         }
         h.last_seen = now;
         // shortcut: `next` maps keep counts for pruned hosts, prune them too if sleep-history.json grows noticeably
-        self.hosts.retain(|_, h| h.last_seen + HOST_TTL_SECS > now);
+        self.hosts.retain(|_, h| h.last_seen.saturating_add(HOST_TTL_SECS) > now);
     }
 
     pub fn return_gap(&self, host: &str) -> Option<u64> {
@@ -282,9 +282,9 @@ impl Policy {
         for t in &snap.tabs {
             let gap = history.return_gap(&t.host).or(t.avg_return_gap_secs).unwrap_or(0);
             let memo = history.tabs.entry(t.id.clone()).or_insert(TabMemo { state: t.state, since: 0, protect_until: 0 });
-            if memo.state != t.state && now >= memo.since + self.min_state_secs {
+            if memo.state != t.state && now >= memo.since.saturating_add(self.min_state_secs) {
                 if t.state == SleepState::Live {
-                    memo.protect_until = now + gap;
+                    memo.protect_until = now.saturating_add(gap);
                 }
                 memo.state = t.state;
                 memo.since = now;
@@ -296,7 +296,7 @@ impl Policy {
                 }
                 continue;
             }
-            if now < memo.since + self.min_state_secs || (now < memo.protect_until && !heavy) {
+            if now < memo.since.saturating_add(self.min_state_secs) || (now < memo.protect_until && !heavy) {
                 continue;
             }
             let score = self.sleepiness(t, sys, history);
@@ -337,13 +337,13 @@ impl Policy {
                 .tabs
                 .iter()
                 .filter(|t| t.state == SleepState::Discarded)
-                .filter(|t| history.tabs.get(&t.id).is_some_and(|m| m.state == SleepState::Discarded && now >= m.since + self.min_state_secs))
+                .filter(|t| history.tabs.get(&t.id).is_some_and(|m| m.state == SleepState::Discarded && now >= m.since.saturating_add(self.min_state_secs)))
                 .map(|t| (history.prewarm_share(&t.host, active_host, now, self.prewarm_min_hits), t))
                 .filter(|(s, _)| *s >= self.prewarm_min_share)
                 .max_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((_, t)) = best {
                 actions.push(Action::Wake(t.id.clone()));
-                history.tabs.insert(t.id.clone(), TabMemo { state: SleepState::Live, since: now, protect_until: now + self.prewarm_hold_secs });
+                history.tabs.insert(t.id.clone(), TabMemo { state: SleepState::Live, since: now, protect_until: now.saturating_add(self.prewarm_hold_secs) });
             }
         }
         actions
@@ -624,6 +624,22 @@ mod tests {
         let near = p.revisit_probability(&tab("x", 100), &h);
         let past = p.revisit_probability(&tab("x", 5000), &h);
         assert!(near > 0.6 && past == 0.0);
+    }
+
+    #[test]
+    fn corrupt_history_values_do_not_overflow() {
+        let max = u64::MAX;
+        let mut h: History =
+            serde_json::from_str(&format!(r#"{{"hosts":{{"x.com":{{"last_seen":{max},"gaps":[{max},{max},{max}]}}}}}}"#)).unwrap();
+        h.record_activation("x.com", 1000);
+        let mut t = tab("x", 50_000);
+        t.state = SleepState::Frozen;
+        t.avg_return_gap_secs = Some(max);
+        let p = Policy::default();
+        p.decide(&snap(200_000, sys(40), vec![t.clone()]), &mut h);
+        t.state = SleepState::Live;
+        assert!(p.decide(&snap(200_100, sys(40), vec![t.clone()]), &mut h).is_empty());
+        assert!(p.decide(&snap(300_000, sys(40), vec![t]), &mut h).is_empty());
     }
 
     #[test]

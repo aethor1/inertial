@@ -10,10 +10,34 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) {
-    $Exe = Join-Path $root 'target\release\inertial.exe'
-    if (-not (Test-Path $Exe)) { $Exe = Join-Path $root 'target\debug\inertial.exe' }
+    $dist = Join-Path $root 'dist\Inertial'
+    if ((Test-Path -LiteralPath (Join-Path $dist 'inertial.exe')) -and (Test-Path -LiteralPath (Join-Path $dist 'inertial-cli.exe'))) {
+        $Exe = Join-Path $dist 'inertial.exe'
+    }
 }
-if (-not $Cli) { $Cli = Join-Path (Split-Path -Parent $Exe) 'inertial-cli.exe' }
+if (-not $Cli -and $Exe -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Exe) 'inertial-cli.exe'))) {
+    $Cli = Join-Path (Split-Path -Parent $Exe) 'inertial-cli.exe'
+}
+if (-not $Exe -or -not $Cli) {
+    Push-Location $root
+    try {
+        $metadataJson = & cargo metadata --format-version 1 --no-deps
+        if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
+        $metadata = $metadataJson | ConvertFrom-Json
+    } finally { Pop-Location }
+    $binNames = @{}
+    foreach ($packageName in 'inertial', 'inertial-cli') {
+        $package = $metadata.packages | Where-Object { $_.name -eq $packageName }
+        $bins = @($package.targets | Where-Object { $_.kind -contains 'bin' })
+        if ($bins.Count -ne 1) { throw "Expected one binary target for $packageName" }
+        $binNames[$packageName] = $bins[0].name + '.exe'
+    }
+    if (-not $Exe) {
+        $Exe = Join-Path (Join-Path $metadata.target_directory 'release') $binNames['inertial']
+        if (-not (Test-Path -LiteralPath $Exe)) { $Exe = Join-Path (Join-Path $metadata.target_directory 'debug') $binNames['inertial'] }
+    }
+    if (-not $Cli) { $Cli = Join-Path (Split-Path -Parent $Exe) $binNames['inertial-cli'] }
+}
 
 $results = New-Object System.Collections.Generic.List[object]
 $procs = New-Object System.Collections.Generic.List[object]
@@ -64,10 +88,28 @@ function Invoke-Cli {
     $out.Result
 }
 
-function Get-State { Invoke-Cli state --json | ConvertFrom-Json }
+$pipeName = 'inertial-smoke-' + [guid]::NewGuid().ToString('N')
 
-function Invoke-Bridge([string]$Command, $Body = @{}) {
-    $null = Invoke-Cli bridge $Command ($Body | ConvertTo-Json -Compress -Depth 5)
+function Invoke-Pipe([string]$Cmd, [hashtable]$Body = @{}) {
+    $token = (Get-Content -Raw (Join-Path $ProfileDir 'agent.token')).Trim()
+    $req = @{ token = $token; cmd = $Cmd } + $Body
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+    try {
+        $pipe.Connect(5000)
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        $w = New-Object System.IO.StreamWriter($pipe, $utf8)
+        $w.AutoFlush = $true
+        $w.Write(($req | ConvertTo-Json -Compress -Depth 8) + "`n")
+        $resp = (New-Object System.IO.StreamReader($pipe, $utf8)).ReadLine() | ConvertFrom-Json
+    } finally { $pipe.Dispose() }
+    if (-not $resp.ok) { throw "pipe ${Cmd}: $($resp.error)" }
+    $resp.result
+}
+
+function Get-State { Invoke-Pipe 'state' }
+
+function Invoke-Bridge([string]$Command, [hashtable]$Body = @{}) {
+    $null = Invoke-Pipe 'bridge' @{ command = (@{ cmd = $Command } + $Body) }
 }
 
 function Get-UserWorkspaceIds($s) { @($s.workspaces | Where-Object { $_.name -ne 'Agents' } | ForEach-Object { $_.id }) }
@@ -130,14 +172,17 @@ function Wait-Pipe {
 
 function Stop-Inertial {
     Start-Sleep -Milliseconds 1500
-    try { $null = Invoke-Cli quit } catch { }
+    try { $null = Invoke-Pipe 'quit' } catch { }
     Assert ($script:proc.WaitForExit(15000)) 'still running 15 s after quit'
+    $name = [IO.Path]::GetFileNameWithoutExtension($Exe)
+    Wait-Until { -not (Get-Process -Name $name -ErrorAction SilentlyContinue) } 'CEF child processes still running 10 s after quit' 10000
     Assert (Test-Path (Join-Path $ProfileDir 'session.json')) 'no session.json written'
     "exit code $($script:proc.ExitCode)"
 }
 
-$oldHome = $env:INERTIAL_HOME
-$oldAgent = $env:INERTIAL_AGENT
+$envNames = 'INERTIAL_HOME', 'INERTIAL_AGENT', 'INERTIAL_AGENT_PIPE', 'INERTIAL_AGENT_TOKEN_FILE'
+$oldEnv = @{}
+foreach ($n in $envNames) { $oldEnv[$n] = [Environment]::GetEnvironmentVariable($n) }
 $marker = 'inertial-smoke-' + [guid]::NewGuid().ToString('N')
 $page = Join-Path $ProfileDir 'smoke.html'
 $pageUrl = ([Uri]$page).AbsoluteUri
@@ -147,6 +192,8 @@ try {
     Set-Content -Path $page -Value "<!doctype html><title>$marker</title><p>$marker</p>" -Encoding UTF8
     $env:INERTIAL_HOME = $ProfileDir
     $env:INERTIAL_AGENT = '1'
+    $env:INERTIAL_AGENT_PIPE = "\\.\pipe\$pipeName"
+    $env:INERTIAL_AGENT_TOKEN_FILE = Join-Path $ProfileDir 'agent.token'
 
     Invoke-Step 'binaries present, no other instance' {
         Assert (Test-Path $Exe) "missing $Exe"
@@ -224,11 +271,11 @@ try {
     }
 
     Invoke-Step 'taskmgr snapshot' {
-        $snap = Invoke-Cli taskmgr --json | ConvertFrom-Json
+        $snap = Invoke-Pipe 'taskmgr'
         $rows = @($snap.rows)
         foreach ($k in 'browser', 'ui', 'tab') { Assert (@($rows | Where-Object { $_.kind -eq $k }).Count -gt 0) "no '$k' row" }
         Assert (@($rows | Where-Object { $_.kind -eq 'browser' -and $_.pid -eq $script:proc.Id }).Count -eq 1) "browser row pid is not $($script:proc.Id)"
-        Assert (@($rows | Where-Object { $_.tabId -eq $script:agentTab }).Count -gt 0) 'no row for the agent tab'
+        Assert (@($rows | Where-Object { @($_.tabIds) -contains $script:agentTab }).Count -gt 0) 'no row for the agent tab'
         Assert ($null -ne $snap.totals) 'no totals'
         foreach ($r in $rows) {
             foreach ($f in 'cpu', 'workingSet', 'privateBytes', 'gpuDedicated', 'gpuShared', 'gpuEngine', 'ioRead', 'ioWrite', 'uptimeSec') {
@@ -281,8 +328,7 @@ finally {
             Add-Result "force-killed pid $($p.Id)" $false 'smoke-launched process still alive at end'
         }
     }
-    if ($null -eq $oldHome) { Remove-Item Env:INERTIAL_HOME -ErrorAction SilentlyContinue } else { $env:INERTIAL_HOME = $oldHome }
-    if ($null -eq $oldAgent) { Remove-Item Env:INERTIAL_AGENT -ErrorAction SilentlyContinue } else { $env:INERTIAL_AGENT = $oldAgent }
+    foreach ($n in $envNames) { [Environment]::SetEnvironmentVariable($n, $oldEnv[$n]) }
 }
 
 $failed = @($results | Where-Object { $_.Result -eq 'FAIL' }).Count

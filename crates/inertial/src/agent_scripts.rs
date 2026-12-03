@@ -63,6 +63,7 @@ pub fn scroll(dy: i64) -> String {
 
 pub fn wait_for(selector: &str, timeout: u64) -> String {
     let selector = serde_json::to_string(selector).unwrap();
+    let timeout = timeout.min(i32::MAX as u64);
     format!(
         r#"new Promise((resolve, reject) => {{
         const selector = {selector};
@@ -150,6 +151,7 @@ mod tests {
         let text = "a\"\\\n\u{2028}";
         assert!(type_text(3, text).contains(&serde_json::to_string(text).unwrap()));
         assert!(wait_for("[data-x=\"test\"]", 250).contains("250"));
+        assert!(wait_for("body", u64::MAX).contains("2147483647"));
         assert!(see(17, true).contains(".slice(0, 17)"));
     }
 
