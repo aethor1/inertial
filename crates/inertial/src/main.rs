@@ -2,7 +2,9 @@
 
 mod agent;
 mod agent_scripts;
+mod extensions;
 mod model;
+mod pages;
 mod platform;
 mod runtime;
 mod scheme;

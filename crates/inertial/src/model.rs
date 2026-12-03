@@ -155,6 +155,14 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing or invalid {key}"))
 }
 
+fn nav_url<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    let url = string(value, key)?;
+    if url.trim_start().get(..11).is_some_and(|s| s.eq_ignore_ascii_case("javascript:")) {
+        return Err("javascript: urls are not allowed".into());
+    }
+    Ok(url)
+}
+
 fn boolean(value: &Value, key: &str) -> Result<bool, String> {
     value
         .get(key)
@@ -260,7 +268,8 @@ impl Default for Model {
             settings_writable: true,
         };
         model.ensure_agents();
-        let id = model.new_tab("https://www.google.com", "home", false);
+        let id = model.new_tab(crate::pages::NEWTAB_URL, "home", false);
+        model.tab_mut(&id).unwrap().sleep = SleepState::Live;
         model.activate(&id).unwrap();
         model
     }
@@ -395,6 +404,9 @@ impl Model {
                 let active =
                     tab.get("id").and_then(Value::as_str) == self.state.active_tab.as_deref();
                 let object = tab.as_object_mut().unwrap();
+                if let Some(url) = object.get("url").and_then(Value::as_str).map(str::to_owned) {
+                    object.insert("url".into(), json!(crate::pages::sanitize_saved_url(&url)));
+                }
                 for field in ["loading", "audible", "muted"] {
                     object.remove(field);
                 }
@@ -451,7 +463,9 @@ impl Model {
             return Err("agent tabs cannot take focus".into());
         }
         tab.last_active = now_ms();
-        tab.sleep = SleepState::Live;
+        if tab.sleep != SleepState::Discarded {
+            tab.sleep = SleepState::Live;
+        }
         let workspace = tab.workspace.clone();
         self.state.active_workspace = workspace;
         self.state.active_tab = Some(tab_id.into());
@@ -551,7 +565,7 @@ impl Model {
         if !self.state.workspaces.iter().any(|w| w.id == tab.workspace) {
             tab.workspace = self.state.active_workspace.clone();
         }
-        tab.sleep = SleepState::Discarded;
+        tab.sleep = SleepState::Live;
         tab.loading = false;
         tab.audible = false;
         let id = tab.id.clone();
@@ -570,14 +584,19 @@ impl Model {
                 if workspace == AGENTS || !self.state.workspaces.iter().any(|w| w.id == workspace) {
                     return Err("unknown workspace".into());
                 }
+                if request.get("url").and_then(Value::as_str).is_some_and(|u| !u.trim().is_empty()) {
+                    nav_url(request, "url")?;
+                }
                 let id = self.new_tab(
                     request
                         .get("url")
                         .and_then(Value::as_str)
-                        .unwrap_or("https://www.google.com"),
+                        .filter(|url| !url.trim().is_empty())
+                        .unwrap_or(crate::pages::NEWTAB_URL),
                     &workspace,
                     false,
                 );
+                self.tab_mut(&id).unwrap().sleep = SleepState::Live;
                 self.activate(&id)?;
             }
             "tab.activate" => self.activate(string(request, "id")?)?,
@@ -648,7 +667,7 @@ impl Model {
                 }
             }
             "nav.go" => {
-                let url = string(request, "url")?.to_string();
+                let url = nav_url(request, "url")?.to_string();
                 let tab = self.tab_mut(string(request, "id")?).ok_or("unknown tab")?;
                 tab.url = url;
                 tab.loading = true;
@@ -830,7 +849,10 @@ impl Model {
                 }
                 let ratios = vec![1.0 / ids.len() as f64; ids.len()];
                 for id in &ids {
-                    self.tab_mut(id).unwrap().sleep = SleepState::Live;
+                    let tab = self.tab_mut(id).unwrap();
+                    if tab.sleep != SleepState::Discarded {
+                        tab.sleep = SleepState::Live;
+                    }
                 }
                 self.state.active_tab = Some(ids[0].clone());
                 self.state.split = Some(Split {
@@ -862,7 +884,7 @@ impl Model {
             }
             "glance.open" => {
                 self.state.glance = Some(Glance {
-                    url: string(request, "url")?.into(),
+                    url: nav_url(request, "url")?.into(),
                     title: String::new(),
                 })
             }
@@ -871,6 +893,7 @@ impl Model {
                 let glance = self.state.glance.take().ok_or("no glance open")?;
                 let workspace = self.state.active_workspace.clone();
                 let id = self.new_tab(&glance.url, &workspace, false);
+                self.tab_mut(&id).unwrap().sleep = SleepState::Live;
                 self.activate(&id)?;
             }
             "compact.toggle" => self.state.compact = !self.state.compact,
@@ -912,7 +935,15 @@ impl Model {
                 }
                 self.state.settings["mods"][file] = json!(enabled);
             }
-            "mods.list" | "taskmgr.subscribe" | "taskmgr.kill" => {}
+            "mods.list"
+            | "taskmgr.subscribe"
+            | "taskmgr.kill"
+            | "extensions.list"
+            | "extensions.toggle"
+            | "extensions.remove"
+            | "extensions.loadUnpacked"
+            | "extensions.import"
+            | "agent.status" => {}
             cmd => return Err(format!("unknown command: {cmd}")),
         }
         Ok(())
@@ -970,6 +1001,20 @@ fn validate_theme(theme: &Theme) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn javascript_urls_are_rejected() {
+        let mut model = Model::default();
+        let tab = model.state.active_tab.clone().unwrap();
+        for url in ["javascript:alert(1)", "  JavaScript:alert(1)"] {
+            assert!(model.command(&json!({"cmd":"nav.go","id":tab,"url":url})).is_err());
+            assert!(model.command(&json!({"cmd":"tab.new","url":url})).is_err());
+            assert!(model.command(&json!({"cmd":"glance.open","url":url})).is_err());
+        }
+        assert_ne!(model.tab(&tab).unwrap().url, "javascript:alert(1)");
+        model.command(&json!({"cmd":"nav.go","id":tab,"url":"https://example.com"})).unwrap();
+        model.command(&json!({"cmd":"tab.new"})).unwrap();
+    }
 
     #[test]
     fn lazy_restore_and_persistence() {
@@ -1125,5 +1170,38 @@ mod tests {
             .command(&json!({"cmd":"tab.move","id":second,"workspace":other,"index":0}))
             .unwrap();
         assert!(model.state.split.is_none());
+    }
+
+    #[test]
+    fn newtab_default_and_transient_urls_are_never_saved() {
+        let dir = std::env::temp_dir().join(id("inertial-pages-test"));
+        let mut model = Model::default();
+        assert_eq!(model.state.tabs[0].url, crate::pages::NEWTAB_URL);
+        model.command(&json!({"cmd":"tab.new"})).unwrap();
+        let active = model.state.active_tab.clone().unwrap();
+        assert_eq!(model.tab(&active).unwrap().url, crate::pages::NEWTAB_URL);
+        assert_eq!(model.tab(&active).unwrap().sleep, SleepState::Live);
+
+        let discarded = model.new_tab("https://example.org/docs", "home", false);
+        assert_eq!(model.tab(&discarded).unwrap().sleep, SleepState::Discarded);
+        model.activate(&discarded).unwrap();
+        assert_eq!(model.tab(&discarded).unwrap().sleep, SleepState::Discarded);
+
+        model.tab_mut(&discarded).unwrap().url = crate::pages::sleeping_url(
+            "https://example.org/docs",
+            "Docs",
+            "",
+            &discarded,
+        );
+        let err_tab = model.new_tab(
+            &crate::pages::error_url("-106", "https://offline.example/", "t-err"),
+            "home",
+            false,
+        );
+        model.save(&dir).unwrap();
+        let restored = Model::load(&dir);
+        assert_eq!(restored.tab(&discarded).unwrap().url, "https://example.org/docs");
+        assert_eq!(restored.tab(&err_tab).unwrap().url, "https://offline.example/");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -28,25 +28,20 @@ fn contained_path(root: &Path, path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-fn resource(url: &str) -> (Vec<u8>, String, i32) {
+pub fn is_trusted_url(url: &str) -> bool {
     let Some(tail) = url.strip_prefix("inertial://") else {
-        return (Vec::new(), "text/plain".into(), 400);
+        return false;
     };
-    let path = tail.split(['?', '#']).next().unwrap_or("");
-    let path = if path == "taskmanager" || path == "taskmanager/" {
-        "taskmanager.html"
-    } else {
-        match path
-            .strip_prefix("ui/")
-            .or_else(|| path.strip_prefix("taskmanager/"))
-        {
-            Some(path) => path,
-            None => return (b"Not found".to_vec(), "text/plain".into(), 404),
-        }
-    };
-    let path = if path.is_empty() { "index.html" } else { path };
+    let host = tail.split(['/', '?', '#']).next().unwrap_or("");
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "ui" | "taskmanager" | "newtab" | "extensions" | "agents" | "sleeping" | "error" | "pages"
+    )
+}
+
+fn decode_path(raw: &str) -> Option<PathBuf> {
     let mut decoded = Vec::new();
-    let bytes = path.as_bytes();
+    let bytes = raw.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
@@ -65,37 +60,96 @@ fn resource(url: &str) -> (Vec<u8>, String, i32) {
         decoded.push(bytes[index]);
         index += 1;
     }
+    if decoded.contains(&0) {
+        return None;
+    }
     let path = PathBuf::from(String::from_utf8_lossy(&decoded).as_ref());
     if path
         .components()
         .any(|c| !matches!(c, Component::Normal(_)))
-        || decoded.contains(&0)
     {
-        return (b"Forbidden".to_vec(), "text/plain".into(), 403);
+        return None;
     }
-    let mime = match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
-        "html" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "application/javascript",
-        "json" => "application/json",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "ico" => "image/x-icon",
-        "woff2" => "font/woff2",
-        _ => "application/octet-stream",
+    Some(path)
+}
+
+fn resource(url: &str) -> (Vec<u8>, String, i32) {
+    let Some(tail) = url.strip_prefix("inertial://") else {
+        return (Vec::new(), "text/plain".into(), 400);
     };
-    let file = contained_path(&root(), &path);
-    if file
-        .as_ref()
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    let raw = tail.split(['?', '#']).next().unwrap_or("");
+    let (host, rest) = match raw.split_once('/') {
+        Some((h, r)) => (h, r),
+        None => (raw, ""),
+    };
+    let candidates: Vec<String> = match host.to_ascii_lowercase().as_str() {
+        "ui" => vec![if rest.is_empty() {
+            "index.html".into()
+        } else {
+            rest.to_owned()
+        }],
+        "taskmanager" => vec![if rest.is_empty() {
+            "taskmanager.html".into()
+        } else {
+            rest.to_owned()
+        }],
+        "newtab" | "extensions" | "agents" | "sleeping" | "error" => {
+            if rest.is_empty() {
+                vec![format!("pages/{}.html", host.to_ascii_lowercase())]
+            } else {
+                vec![format!("pages/{rest}"), rest.to_owned()]
+            }
+        }
+        "pages" => {
+            if rest.is_empty() {
+                return (b"Not found".to_vec(), "text/plain".into(), 404);
+            }
+            vec![format!("pages/{rest}"), rest.to_owned()]
+        }
+        _ => return (b"Not found".to_vec(), "text/plain".into(), 404),
+    };
+    let mut decoded_candidates = Vec::new();
+    for candidate in &candidates {
+        let Some(path) = decode_path(candidate) else {
+            return (b"Forbidden".to_vec(), "text/plain".into(), 403);
+        };
+        decoded_candidates.push(path);
+    }
+    let root = root();
+    for path in &decoded_candidates {
+        let mime = match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
+            "html" => "text/html",
+            "css" => "text/css",
+            "js" | "mjs" => "application/javascript",
+            "json" => "application/json",
+            "svg" => "image/svg+xml",
+            "png" => "image/png",
+            "ico" => "image/x-icon",
+            "woff2" => "font/woff2",
+            _ => "application/octet-stream",
+        };
+        let file = contained_path(&root, path);
+        if file
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            return (b"Forbidden".to_vec(), "text/plain".into(), 403);
+        }
+        if let Ok(bytes) = file.and_then(std::fs::read) {
+            return (bytes, mime.into(), 200);
+        }
+    }
+    if decoded_candidates
+        .first()
+        .is_some_and(|p| p == Path::new("index.html") || p == Path::new("taskmanager.html"))
     {
-        return (b"Forbidden".to_vec(), "text/plain".into(), 403);
+        return (
+            br#"<!doctype html><meta charset="utf-8"><title>Inertial</title><style>body{margin:0;background:#12131a;color:#ddd;font:15px system-ui}aside{width:240px;padding:24px;box-sizing:border-box}h1{font-size:20px}</style><aside><h1>Inertial</h1><p>UI not built</p></aside><script>window.__inertialEmit=(e,d)=>{if(e==='state')document.title='Inertial'};addEventListener('DOMContentLoaded',()=>{if(window.cefQuery)cefQuery({request:JSON.stringify({cmd:'ui.layout',sidebarWidth:240,compact:false,contentRect:{x:240,y:0,width:innerWidth-240,height:innerHeight}}),onSuccess:()=>{},onFailure:()=>{}})});</script>"#.to_vec(),
+            "text/html".into(),
+            200,
+        );
     }
-    match file.and_then(std::fs::read) {
-        Ok(bytes) => (bytes, mime.into(), 200),
-        Err(_) if path == PathBuf::from("index.html") || path == PathBuf::from("taskmanager.html") => (br#"<!doctype html><meta charset="utf-8"><title>Inertial</title><style>body{margin:0;background:#12131a;color:#ddd;font:15px system-ui}aside{width:240px;padding:24px;box-sizing:border-box}h1{font-size:20px}</style><aside><h1>Inertial</h1><p>UI not built</p></aside><script>window.__inertialEmit=(e,d)=>{if(e==='state')document.title='Inertial'};addEventListener('DOMContentLoaded',()=>{if(window.cefQuery)cefQuery({request:JSON.stringify({cmd:'ui.layout',sidebarWidth:240,compact:false,contentRect:{x:240,y:0,width:innerWidth-240,height:innerHeight}}),onSuccess:()=>{},onFailure:()=>{}})});</script>"#.to_vec(), "text/html".into(), 200),
-        Err(_) => (b"Not found".to_vec(), "text/plain".into(), 404),
-    }
+    (b"Not found".to_vec(), "text/plain".into(), 404)
 }
 
 wrap_scheme_handler_factory! {
@@ -168,5 +222,40 @@ mod tests {
         let taskmanager = super::resource("inertial://taskmanager/taskmanager.js");
         assert_eq!(ui, taskmanager);
         assert_eq!(super::resource("inertial://unknown/index.html").2, 404);
+    }
+
+    #[test]
+    fn builtin_pages_and_relative_assets_resolve() {
+        for (short, direct) in [
+            ("inertial://newtab", "inertial://ui/pages/newtab.html"),
+            ("inertial://extensions", "inertial://ui/pages/extensions.html"),
+            ("inertial://agents", "inertial://ui/pages/agents.html"),
+            ("inertial://sleeping?id=t1", "inertial://ui/pages/sleeping.html?id=t1"),
+            ("inertial://error?code=-106", "inertial://ui/pages/error.html?code=-106"),
+        ] {
+            let a = super::resource(short);
+            let b = super::resource(direct);
+            assert_eq!(a.2, 200, "{short}");
+            assert_eq!(a, b, "{short}");
+        }
+        assert_eq!(
+            super::resource("inertial://newtab/style.css"),
+            super::resource("inertial://ui/style.css")
+        );
+        assert_eq!(
+            super::resource("inertial://newtab/pages.css"),
+            super::resource("inertial://ui/pages/pages.css")
+        );
+        assert_eq!(
+            super::resource("inertial://extensions/extensions.js"),
+            super::resource("inertial://ui/pages/extensions.js")
+        );
+        assert!(super::is_trusted_url("inertial://newtab"));
+        assert!(super::is_trusted_url("inertial://ui/pages/error.html?code=-106"));
+        assert!(super::is_trusted_url("inertial://extensions"));
+        assert!(super::is_trusted_url("inertial://agents"));
+        assert!(super::is_trusted_url("inertial://sleeping?id=t1"));
+        assert!(!super::is_trusted_url("https://example.com"));
+        assert!(!super::is_trusted_url("inertial://unknown/page.html"));
     }
 }

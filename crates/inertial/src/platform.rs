@@ -21,8 +21,9 @@ use windows_sys::Win32::{
             UnregisterPowerSettingNotification, HPOWERNOTIFY, SYSTEM_POWER_STATUS,
         },
         Registry::{
-            RegCloseKey, RegCreateKeyExW, RegQueryValueExW, RegSetValueExW, HKEY_CURRENT_USER,
-            KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+            RegCloseKey, RegCreateKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+            RegSetValueExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ,
+            KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
         },
         SystemInformation::GetSystemTimeAsFileTime,
         SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_POWER_SAVING_STATUS},
@@ -46,6 +47,9 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
 }
 
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("INERTIAL_DATA_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
     if let Some(home) = env::var_os("INERTIAL_HOME").filter(|home| !home.is_empty()) {
         return PathBuf::from(home);
     }
@@ -53,6 +57,67 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir)
         .join("Inertial")
+}
+
+pub fn chrome_user_data_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("INERTIAL_CHROME_USER_DATA").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("Google")
+        .join("Chrome")
+        .join("User Data")
+}
+
+pub fn chrome_extension_forcelist() -> Vec<String> {
+    let subkey = wide("Software\\Policies\\Google\\Chrome\\ExtensionInstallForcelist");
+    let mut ids = Vec::new();
+    for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        unsafe {
+            let mut key = ptr::null_mut();
+            if RegOpenKeyExW(hive, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                continue;
+            }
+            let mut index = 0u32;
+            loop {
+                let mut name = [0u16; 256];
+                let mut name_len = name.len() as u32;
+                let mut kind = 0u32;
+                let mut data = [0u16; 1024];
+                let mut data_bytes = (data.len() * 2) as u32;
+                let status = RegEnumValueW(
+                    key,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null_mut(),
+                    &mut kind,
+                    data.as_mut_ptr().cast(),
+                    &mut data_bytes,
+                );
+                if status != 0 {
+                    break;
+                }
+                index += 1;
+                if kind == REG_SZ {
+                    let units = (data_bytes as usize) / 2;
+                    let slice = &data[..units.min(data.len())];
+                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    let text = String::from_utf16_lossy(&slice[..end]);
+                    if let Some(id) = text.split(';').next().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+            RegCloseKey(key);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 pub fn mods_dir() -> PathBuf {
