@@ -45,8 +45,9 @@ try {
         if (-not (Test-Path -LiteralPath $binaries[$packageName] -PathType Leaf)) { throw "Missing $($binaries[$packageName])" }
     }
 
-    $output = Get-ChildItem -LiteralPath (Join-Path $profileDir 'build') -Recurse -File -Filter output |
-        Where-Object { $_.FullName -like '*\cef-dll-sys*' } |
+    $output = Get-ChildItem -LiteralPath (Join-Path $profileDir 'build') -Directory |
+        Where-Object { $_.Name -like 'cef-dll-sys-*' } |
+        ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName 'output') -ErrorAction SilentlyContinue } |
         Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     if ($output) {
         $cefLine = Get-Content -LiteralPath $output.FullName | Where-Object { $_ -like 'cargo::metadata=CEF_DIR=*' } | Select-Object -Last 1
