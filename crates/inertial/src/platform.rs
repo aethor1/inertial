@@ -36,8 +36,8 @@ use windows_sys::Win32::{
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            FindWindowW, SetForegroundWindow, ShowWindow, DEVICE_NOTIFY_WINDOW_HANDLE, SW_RESTORE,
-            WM_NCDESTROY, WM_POWERBROADCAST,
+            FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, DEVICE_NOTIFY_WINDOW_HANDLE,
+            SW_RESTORE, SW_SHOW, WM_NCDESTROY, WM_POWERBROADCAST,
         },
     },
 };
@@ -143,17 +143,31 @@ impl SingleInstance {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
-                let title = wide("Inertial");
-                let window = FindWindowW(ptr::null(), title.as_ptr());
-                if !window.is_null() {
-                    ShowWindow(window, SW_RESTORE);
-                    SetForegroundWindow(window);
-                }
                 return Ok(None);
             }
             Ok(Some(Self(handle)))
         }
     }
+}
+
+pub fn bring_to_front(window: HWND) {
+    if window.is_null() {
+        return;
+    }
+    unsafe {
+        if IsIconic(window) != 0 {
+            ShowWindow(window, SW_RESTORE);
+        } else {
+            ShowWindow(window, SW_SHOW);
+        }
+        SetForegroundWindow(window);
+    }
+}
+
+pub fn focus_existing_window() {
+    let title = wide("Inertial");
+    let window = unsafe { FindWindowW(ptr::null(), title.as_ptr()) };
+    bring_to_front(window);
 }
 
 impl Drop for SingleInstance {

@@ -3,6 +3,7 @@
 mod agent;
 mod agent_scripts;
 mod extensions;
+mod launch;
 mod model;
 mod pages;
 mod platform;
