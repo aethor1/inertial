@@ -80,25 +80,35 @@ function mountOverlay(type, dialogEl) {
   return currentOverlay;
 }
 
-export function openPalette(state, initialQuery = "") {
+export function openPalette(state, initialQuery = "", options = {}) {
   lastState = state;
+  const isNewTabMode = options?.mode === "newtab";
   const dialog = document.createElement("div");
   dialog.className = "palette-dialog";
   dialog.setAttribute("role", "dialog");
   dialog.setAttribute("aria-modal", "true");
-  dialog.setAttribute("aria-label", "Command palette and URL bar");
+  dialog.setAttribute("aria-label", isNewTabMode ? "New tab command bar" : "Command palette and URL bar");
 
   const inputRow = document.createElement("div");
   inputRow.className = "palette-input-row";
-  inputRow.appendChild(createIcon("search", "palette-search-icon"));
+  inputRow.appendChild(createIcon(isNewTabMode ? "plus" : "search", "palette-search-icon"));
 
   const input = document.createElement("input");
   input.type = "text";
   input.className = "palette-input";
-  input.placeholder = "Enter URL, search, or type a command...";
+  input.placeholder = isNewTabMode
+    ? "Search or enter URL for new tab..."
+    : "Search, enter URL, or type a command...";
   input.value = initialQuery;
-  input.setAttribute("aria-label", "URL or command");
+  input.setAttribute("aria-label", isNewTabMode ? "URL or search for new tab" : "URL or command");
   inputRow.appendChild(input);
+
+  if (isNewTabMode) {
+    const modePill = document.createElement("span");
+    modePill.className = "palette-mode-pill";
+    modePill.textContent = "New Tab";
+    inputRow.appendChild(modePill);
+  }
 
   const hint = document.createElement("span");
   hint.className = "palette-kbd";
@@ -133,7 +143,7 @@ export function openPalette(state, initialQuery = "") {
         kind: "command",
         icon: "sidebar",
         title: "Toggle Compact Mode",
-        subtitle: lastState?.compact ? "Show sidebar and toolbar" : "Hide chrome until left edge hover",
+        subtitle: lastState?.compact ? "Show sidebar" : "Hide sidebar until left edge hover",
         shortcut: "Ctrl+Alt+C",
         run: () => sendFn({ cmd: "compact.toggle" })
       },
@@ -206,13 +216,17 @@ export function openPalette(state, initialQuery = "") {
       out.push({
         kind: "navigate",
         icon: urlLike ? "globe" : "search",
-        title: urlLike ? `Go to ${targetUrl}` : `Search for "${q}"`,
-        subtitle: urlLike ? "Navigate active tab" : targetUrl,
+        title: isNewTabMode
+          ? (urlLike ? `Open ${targetUrl}` : `Search for "${q}"`)
+          : (urlLike ? `Go to ${targetUrl}` : `Search for "${q}"`),
+        subtitle: isNewTabMode
+          ? (urlLike ? "Open in new tab" : targetUrl)
+          : (urlLike ? "Navigate active tab" : targetUrl),
         run: () => {
-          if (lastState?.activeTab) {
-            sendFn({ cmd: "nav.go", id: lastState.activeTab, url: targetUrl });
-          } else {
+          if (isNewTabMode || !lastState?.activeTab) {
             sendFn({ cmd: "tab.new", url: targetUrl, workspace: lastState?.activeWorkspace });
+          } else {
+            sendFn({ cmd: "nav.go", id: lastState.activeTab, url: targetUrl });
           }
         }
       });
@@ -225,6 +239,15 @@ export function openPalette(state, initialQuery = "") {
           run: () => sendFn({ cmd: "glance.open", url: targetUrl })
         });
       }
+    } else if (isNewTabMode) {
+      out.push({
+        kind: "command",
+        icon: "plus",
+        title: "Open Blank New Tab",
+        subtitle: "Create a new tab in current workspace",
+        shortcut: "Enter",
+        run: () => sendFn({ cmd: "tab.new", workspace: lastState?.activeWorkspace })
+      });
     }
 
     const tabs = (lastState?.tabs || []).filter((t) => {
@@ -525,7 +548,7 @@ function renderSettingsBody(body, state) {
 
   addRow(
     "Compact Mode",
-    "Hide sidebar and toolbar until hovering the left edge.",
+    "Hide sidebar until hovering the left edge.",
     createSwitch(Boolean(state?.compact), "Toggle compact mode", () => {
       sendFn({ cmd: "compact.toggle" });
     })
