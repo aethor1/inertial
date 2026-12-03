@@ -49,5 +49,5 @@ jobs:
           $env:PATH = "$env:GITHUB_WORKSPACE\target\debug;$env:PATH"
           cargo test --workspace --locked --no-fail-fast 2>&1 | Tee-Object -FilePath test.log
           $code = $LASTEXITCODE
-          Select-String -Path test.log -Pattern 'panicked at|^test .* FAILED|^error' | Select-Object -First 30 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+          Select-String -CaseSensitive -Path test.log -Pattern 'panicked at|^test .* FAILED|^error|exit code|STATUS_|^---- ' | Select-Object -First 30 | ForEach-Object { Write-Output "::error::$($_.Line)" }
           exit $code
