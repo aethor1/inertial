@@ -117,7 +117,7 @@ impl BrowserSideHandler for Bridge {
                 .iter()
                 .find(|(_, entry)| {
                     Some(entry.browser.identifier()) == identifier
-                        && !core.closing_browsers.contains(&entry.browser.identifier())
+                        && !core.lifecycle.is_closing_browser(entry.browser.identifier())
                 })
                 .map(|(id, _)| id.clone());
             if !bridge_allowed(
@@ -182,16 +182,244 @@ struct Pending {
     retry: Option<(AgentRequest, std::time::Instant, u64)>,
 }
 
+struct PendingCreation {
+    generation: u64,
+    initial_url: String,
+    pending_url: Option<String>,
+    canceled: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EnsureAction {
+    Ready,
+    Defer,
+    Create(u64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CreatedAction {
+    Attach { pending_url: Option<String> },
+    CloseChild,
+    CloseHost,
+    Ignore,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ClosedAction {
+    removed_active: bool,
+    requested: bool,
+    should_recreate: bool,
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    ui_pending: bool,
+    next_generation: u64,
+    active_ids: HashMap<String, i32>,
+    browsers: HashSet<i32>,
+    creating: HashMap<String, PendingCreation>,
+    closing: HashMap<i32, String>,
+    recreate: HashSet<String>,
+}
+
+impl Lifecycle {
+    fn is_closing_browser(&self, identifier: i32) -> bool {
+        self.closing.contains_key(&identifier)
+    }
+    fn is_closing_id(&self, id: &str) -> bool {
+        self.closing.values().any(|owner| owner == id)
+    }
+    fn live_browser_id(&self, id: &str) -> Option<i32> {
+        self.active_ids
+            .get(id)
+            .copied()
+            .filter(|identifier| !self.closing.contains_key(identifier))
+    }
+    fn is_current_browser(&self, id: &str, identifier: Option<i32>) -> bool {
+        identifier.is_some() && self.live_browser_id(id) == identifier
+    }
+    fn creating_ids(&self) -> impl Iterator<Item = &str> {
+        self.creating.keys().map(String::as_str)
+    }
+    fn can_quit(&self) -> bool {
+        self.browsers.is_empty() && self.creating.is_empty() && !self.ui_pending
+    }
+    fn begin_ensure(&mut self, id: &str, url: &str) -> EnsureAction {
+        if self.live_browser_id(id).is_some() {
+            self.recreate.remove(id);
+            return EnsureAction::Ready;
+        }
+        if self.is_closing_id(id) {
+            self.recreate.insert(id.to_owned());
+            return EnsureAction::Defer;
+        }
+        if let Some(pending) = self.creating.get(id) {
+            if pending.canceled {
+                self.recreate.insert(id.to_owned());
+            } else {
+                self.recreate.remove(id);
+            }
+            return EnsureAction::Defer;
+        }
+        self.recreate.remove(id);
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        self.creating.insert(
+            id.to_owned(),
+            PendingCreation {
+                generation,
+                initial_url: url.to_owned(),
+                pending_url: None,
+                canceled: false,
+            },
+        );
+        EnsureAction::Create(generation)
+    }
+    fn abort_create(&mut self, id: &str, generation: u64) {
+        if self
+            .creating
+            .get(id)
+            .is_some_and(|pending| pending.generation == generation)
+        {
+            self.creating.remove(id);
+        }
+    }
+    fn queue_navigation(&mut self, id: &str, url: &str) {
+        if let Some(pending) = self.creating.get_mut(id) {
+            if !pending.canceled && (pending.pending_url.is_some() || pending.initial_url != url) {
+                pending.pending_url = Some(url.to_owned());
+            }
+        }
+    }
+    fn cancel_creation(&mut self, id: &str) {
+        self.recreate.remove(id);
+        if let Some(pending) = self.creating.get_mut(id) {
+            pending.canceled = true;
+            pending.pending_url = None;
+        }
+    }
+    fn cancel_all_creations(&mut self) {
+        self.recreate.clear();
+        for pending in self.creating.values_mut() {
+            pending.canceled = true;
+            pending.pending_url = None;
+        }
+    }
+    fn begin_close(&mut self, id: &str) -> Option<i32> {
+        self.cancel_creation(id);
+        let identifier = self.active_ids.get(id).copied()?;
+        if self.closing.contains_key(&identifier) {
+            None
+        } else {
+            self.closing.insert(identifier, id.to_owned());
+            Some(identifier)
+        }
+    }
+    fn mark_closing(&mut self, identifier: i32, owner: &str) -> bool {
+        if self.closing.contains_key(&identifier) {
+            false
+        } else {
+            self.closing.insert(identifier, owner.to_owned());
+            true
+        }
+    }
+    fn on_after_created(
+        &mut self,
+        id: &str,
+        generation: u64,
+        identifier: i32,
+        app_closing: bool,
+        exists: bool,
+    ) -> CreatedAction {
+        self.browsers.insert(identifier);
+        if id == "ui" {
+            self.ui_pending = false;
+        }
+        if self
+            .creating
+            .get(id)
+            .is_some_and(|pending| pending.generation == generation)
+        {
+            let pending = self.creating.remove(id).unwrap();
+            if app_closing || pending.canceled || !exists {
+                self.closing.insert(identifier, id.to_owned());
+                CreatedAction::CloseChild
+            } else {
+                self.active_ids.insert(id.to_owned(), identifier);
+                CreatedAction::Attach {
+                    pending_url: pending.pending_url,
+                }
+            }
+        } else if app_closing {
+            self.closing.insert(identifier, id.to_owned());
+            CreatedAction::CloseHost
+        } else if id != "ui" && id != "external" {
+            self.closing.insert(identifier, id.to_owned());
+            CreatedAction::CloseChild
+        } else {
+            CreatedAction::Ignore
+        }
+    }
+    fn on_before_close(
+        &mut self,
+        id: &str,
+        identifier: i32,
+        app_closing: bool,
+        tab_wants_live: bool,
+    ) -> ClosedAction {
+        self.browsers.remove(&identifier);
+        let requested = self.closing.remove(&identifier).is_some();
+        let removed_active = self.active_ids.get(id) == Some(&identifier);
+        if removed_active {
+            self.active_ids.remove(id);
+        }
+        let still_closing = self.is_closing_id(id);
+        let wanted = self.recreate.contains(id) || (tab_wants_live && requested);
+        let should_recreate = !app_closing
+            && !still_closing
+            && wanted
+            && !self.active_ids.contains_key(id)
+            && !self.creating.contains_key(id);
+        if !still_closing {
+            self.recreate.remove(id);
+        }
+        ClosedAction {
+            removed_active,
+            requested,
+            should_recreate,
+        }
+    }
+}
+
+fn wake_if_protected(host: &mut impl SleepHost, id: &str) -> bool {
+    if host
+        .model()
+        .tab(id)
+        .is_some_and(|tab| matches!(tab.sleep, SleepState::Throttled | SleepState::Frozen))
+    {
+        sleep_hooks::apply(host, Action::Wake(id.into())).is_ok()
+    } else {
+        false
+    }
+}
+
+fn handle_media_access(host: &mut impl SleepHost, id: &str, capturing: bool) -> bool {
+    if capturing {
+        host.model_mut().capturing.insert(id.to_owned());
+        wake_if_protected(host, id)
+    } else {
+        host.model_mut().capturing.remove(id);
+        false
+    }
+}
+
 struct Core {
     model: Model,
     data: PathBuf,
     window: Option<Window>,
     ui: Option<BrowserView>,
-    ui_pending: bool,
     content: HashMap<String, Content>,
-    creating: HashSet<String>,
-    canceled: HashSet<String>,
-    pending_urls: HashMap<String, String>,
+    lifecycle: Lifecycle,
     page_signals: HashSet<(i32, String, String)>,
     rect: Rect,
     state_pending: bool,
@@ -211,7 +439,6 @@ struct Core {
     power: Value,
     mods: Value,
     browsers: HashMap<i32, Browser>,
-    closing_browsers: HashSet<i32>,
     downloads: HashMap<String, HashSet<u32>>,
     history: History,
     history_writable: bool,
@@ -240,11 +467,8 @@ impl Core {
             data,
             window: None,
             ui: None,
-            ui_pending: false,
             content: HashMap::new(),
-            creating: HashSet::new(),
-            canceled: HashSet::new(),
-            pending_urls: HashMap::new(),
+            lifecycle: Lifecycle::default(),
             page_signals: HashSet::new(),
             rect: Rect {
                 x: 260,
@@ -269,7 +493,6 @@ impl Core {
             power: Value::Null,
             mods: Value::Null,
             browsers: HashMap::new(),
-            closing_browsers: HashSet::new(),
             downloads: HashMap::new(),
         }
     }
@@ -320,14 +543,11 @@ impl Core {
     fn browser(&self, id: &str) -> Option<Browser> {
         self.content
             .get(id)
-            .filter(|entry| !self.closing_browsers.contains(&entry.browser.identifier()))
+            .filter(|entry| !self.lifecycle.is_closing_browser(entry.browser.identifier()))
             .map(|entry| entry.browser.clone())
     }
     fn current_browser(&self, id: &str, identifier: Option<i32>) -> bool {
-        self.content.get(id).is_some_and(|entry| {
-            Some(entry.browser.identifier()) == identifier
-                && !self.closing_browsers.contains(&entry.browser.identifier())
-        })
+        self.lifecycle.is_current_browser(id, identifier)
     }
     fn clear_frame_signals(&mut self, id: &str, identifier: i32, frame: Option<&str>) {
         self.page_signals.retain(|(browser, source, _)| *browser != identifier || frame.is_some_and(|frame| source != frame));
@@ -341,12 +561,6 @@ impl Core {
         if self.closing {
             return Err("browser is closing".into());
         }
-        if self.content.contains_key(id) {
-            return Ok(());
-        }
-        if self.creating.contains(id) {
-            return Ok(());
-        }
         let url = if id == "glance" {
             self.model
                 .state
@@ -358,40 +572,50 @@ impl Core {
             self.model.tab(id).ok_or("unknown tab")?.url.clone()
         };
         let window = self.window.as_ref().ok_or("window not ready")?;
-        let mut client = BrowserClient::new(id.to_owned());
-        let mut info = WindowInfo {
-            runtime_style: RuntimeStyle::CHROME,
-            ..Default::default()
+        match self.lifecycle.begin_ensure(id, &url) {
+            EnsureAction::Ready => Ok(()),
+            EnsureAction::Defer => {
+                if let Some(tab) = self.model.tab_mut(id) {
+                    tab.sleep = SleepState::Live;
+                }
+                Ok(())
+            }
+            EnsureAction::Create(generation) => {
+                let mut client = BrowserClient::new(id.to_owned(), generation);
+                let mut info = WindowInfo {
+                    runtime_style: RuntimeStyle::CHROME,
+                    ..Default::default()
+                }
+                .set_as_child(window.window_handle(), &self.rect);
+                info.style &= !WS_VISIBLE;
+                info.ex_style |= WS_EX_NOACTIVATE;
+                if browser_host_create_browser(
+                    Some(&info),
+                    Some(&mut client),
+                    Some(&CefString::from(url.as_str())),
+                    Some(&BrowserSettings::default()),
+                    None,
+                    None,
+                ) == 0
+                {
+                    self.lifecycle.abort_create(id, generation);
+                    return Err("create Chrome browser failed".into());
+                }
+                if let Some(tab) = self.model.tab_mut(id) {
+                    tab.sleep = SleepState::Live;
+                }
+                Ok(())
+            }
         }
-        .set_as_child(window.window_handle(), &self.rect);
-        info.style &= !WS_VISIBLE;
-        info.ex_style |= WS_EX_NOACTIVATE;
-        self.creating.insert(id.to_owned());
-        if browser_host_create_browser(
-            Some(&info),
-            Some(&mut client),
-            Some(&CefString::from(url.as_str())),
-            Some(&BrowserSettings::default()),
-            None,
-            None,
-        ) == 0
-        {
-            self.creating.remove(id);
-            return Err("create Chrome browser failed".into());
-        }
-        if let Some(tab) = self.model.tab_mut(id) {
-            tab.sleep = SleepState::Live;
-        }
-        Ok(())
     }
     fn close_content(&mut self, id: &str) {
-        self.pending_urls.remove(id);
-        if self.creating.contains(id) {
-            self.canceled.insert(id.to_owned());
-        }
         self.pids.remove(id);
-        if let Some(entry) = self.content.get(id) {
-            if self.closing_browsers.insert(entry.browser.identifier()) {
+        if let Some(identifier) = self.lifecycle.begin_close(id) {
+            if let Some(entry) = self
+                .content
+                .get(id)
+                .filter(|entry| entry.browser.identifier() == identifier)
+            {
                 close_child(&entry.browser);
             }
         }
@@ -401,15 +625,17 @@ impl Core {
             return Ok(());
         }
         let canceled: Vec<_> = self
-            .creating
-            .iter()
+            .lifecycle
+            .creating_ids()
             .filter(|id| {
-                (id.as_str() == "glance" && self.model.state.glance.is_none())
-                    || (id.as_str() != "glance" && self.model.tab(id).is_none())
+                (*id == "glance" && self.model.state.glance.is_none())
+                    || (*id != "glance" && self.model.tab(id).is_none())
             })
-            .cloned()
+            .map(str::to_owned)
             .collect();
-        self.canceled.extend(canceled);
+        for id in canceled {
+            self.lifecycle.cancel_creation(&id);
+        }
         let removed: Vec<_> = self
             .content
             .keys()
@@ -443,7 +669,7 @@ impl Core {
             .unwrap_or_default();
         let boxes = split_rects(&self.rect, visible.len(), layout, &ratios);
         for (id, entry) in &self.content {
-            if id == "glance" || self.closing_browsers.contains(&entry.browser.identifier()) {
+            if id == "glance" || self.lifecycle.is_closing_browser(entry.browser.identifier()) {
                 continue;
             }
             let index = visible.iter().position(|v| v == id);
@@ -462,7 +688,11 @@ impl Core {
         }
         if self.model.state.glance.is_some() {
             self.ensure("glance")?;
-            if let Some(entry) = self.content.get("glance") {
+            if let Some(entry) = self
+                .content
+                .get("glance")
+                .filter(|entry| !self.lifecycle.is_closing_browser(entry.browser.identifier()))
+            {
                 let inset = 36.min(self.rect.width / 8).min(self.rect.height / 8);
                 position(
                     entry,
@@ -578,7 +808,7 @@ impl Core {
                 if let Some(frame) = self.browser(&id).and_then(|b| b.main_frame()) {
                     frame.load_url(Some(&CefString::from(url.as_str())));
                 } else {
-                    self.pending_urls.insert(id.clone(), url);
+                    self.lifecycle.queue_navigation(&id, &url);
                 }
             }
             "glance.open" => {
@@ -989,27 +1219,21 @@ impl Core {
             }
             self.save_history();
         }
-        self.canceled.extend(self.creating.iter().cloned());
+        self.lifecycle.cancel_all_creations();
         let ids: Vec<_> = self.content.keys().cloned().collect();
         for id in ids {
             self.close_content(&id);
         }
         for (identifier, browser) in &self.browsers {
-            if self.closing_browsers.insert(*identifier) {
+            if self.lifecycle.mark_closing(*identifier, "") {
                 if let Some(host) = browser.host() {
                     host.close_browser(1);
                 }
             }
         }
     }
-    fn wake_protected(&mut self, id: &str) {
-        if self
-            .model
-            .tab(id)
-            .is_some_and(|tab| matches!(tab.sleep, SleepState::Throttled | SleepState::Frozen))
-        {
-            let _ = sleep_hooks::apply(self, Action::Wake(id.into()));
-        }
+    fn wake_protected(&mut self, id: &str) -> bool {
+        wake_if_protected(self, id)
     }
     fn update_mods(&mut self) {
         let directory = platform::mods_dir();
@@ -1046,7 +1270,7 @@ impl Core {
     }
     fn refresh_host_state(&mut self) {
         for (id, entry) in &self.content {
-            if self.closing_browsers.contains(&entry.browser.identifier()) {
+            if self.lifecycle.is_closing_browser(entry.browser.identifier()) {
                 continue;
             }
             if let (Some(tab), Some(host)) = (self.model.tab_mut(id), entry.browser.host()) {
@@ -1781,21 +2005,26 @@ wrap_render_process_handler! {
 wrap_browser_process_handler! {
     struct BrowserProcess;
     impl BrowserProcessHandler {
-        fn default_client(&self) -> Option<Client> { Some(BrowserClient::new("external".into())) }
+        fn default_client(&self) -> Option<Client> { Some(BrowserClient::new("external".into(), 0)) }
         fn on_context_initialized(&self) {
             scheme::register();
             router().add_handler(Arc::new(Bridge), false);
-            CORE.with(|cell| { if let Some(core) = cell.borrow_mut().as_mut() { core.ui_pending = true; } });
-            let mut client = BrowserClient::new("ui".into());
+            CORE.with(|cell| { if let Some(core) = cell.borrow_mut().as_mut() { core.lifecycle.ui_pending = true; } });
+            let mut client = BrowserClient::new("ui".into(), 0);
             let mut delegate = ContentDelegate::new();
             let Some(view) = browser_view_create(Some(&mut client), Some(&CefString::from("inertial://ui/index.html")), Some(&BrowserSettings::default()), None, None, Some(&mut delegate)) else {
-                CORE.with(|cell| { if let Some(core) = cell.borrow_mut().as_mut() { core.ui_pending = false; } });
+                CORE.with(|cell| { if let Some(core) = cell.borrow_mut().as_mut() { core.lifecycle.ui_pending = false; } });
                 quit_message_loop(); return;
             };
             CORE.with(|cell| { if let Some(core) = cell.borrow_mut().as_mut() { core.ui = Some(view.clone()); } });
             let mut delegate = MainWindow::new(view);
             if window_create_top_level(Some(&mut delegate)).is_none() {
-                later(0, |core| core.close_all());
+                later(0, |core| {
+                    core.lifecycle.ui_pending = false;
+                    core.ui = None;
+                    core.close_all();
+                    if core.lifecycle.can_quit() { quit_message_loop(); }
+                });
             }
         }
     }
@@ -1839,7 +2068,7 @@ wrap_window_delegate! {
             later(0, |core| core.close_all());
         }
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
-            later(0, |core| { core.close_all(); core.window = None; if core.browsers.is_empty() && core.creating.is_empty() && !core.ui_pending { quit_message_loop(); } });
+            later(0, |core| { core.close_all(); core.window = None; if core.lifecycle.can_quit() { quit_message_loop(); } });
         }
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
             later(0, |core| core.close_all());
@@ -1850,9 +2079,9 @@ wrap_window_delegate! {
 }
 
 wrap_client! {
-    struct BrowserClient { id: String }
+    struct BrowserClient { id: String, generation: u64 }
     impl Client {
-        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(LifeSpan::new(self.id.clone())) }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(LifeSpan::new(self.id.clone(), self.generation)) }
         fn load_handler(&self) -> Option<LoadHandler> { Some(Loading::new(self.id.clone())) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(Display::new(self.id.clone())) }
         fn keyboard_handler(&self) -> Option<KeyboardHandler> { (self.id != "external").then(Keyboard::new) }
@@ -1875,7 +2104,15 @@ wrap_client! {
             }
             if let Some(pid) = message.as_ref().filter(|m| CefString::from(&m.name()).to_string() == "inertial.pid").map(|m| m.argument_list().map(|a| a.int(0) as u32).unwrap_or(0)) {
                 let id = self.id.clone();
-                later(0, move |core| { if id == "ui" || core.model.tab(&id).is_some() { core.pids.insert(id, pid); } });
+                let identifier = browser.as_deref().map(|browser| browser.identifier());
+                later(0, move |core| {
+                    let valid = if id == "ui" {
+                        core.ui.as_ref().and_then(|view| view.browser()).is_some_and(|browser| Some(browser.identifier()) == identifier)
+                    } else {
+                        core.current_browser(&id, identifier)
+                    };
+                    if valid { core.pids.insert(id, pid); }
+                });
                 return 1;
             }
             router().on_process_message_received(browser.cloned(), frame.cloned(), process, message.cloned()) as i32
@@ -1936,38 +2173,46 @@ fn track_download(id: &str, browser: Option<&mut Browser>, item: &DownloadItem) 
             core.model.downloading.remove(&id);
         } else {
             core.model.downloading.insert(id.clone());
-            core.wake_protected(&id);
+            if core.wake_protected(&id) {
+                core.changed();
+            }
         }
     });
 }
 
 wrap_life_span_handler! {
-    struct LifeSpan { id: String }
+    struct LifeSpan { id: String, generation: u64 }
     impl LifeSpanHandler {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
-            let Some(browser) = browser.cloned() else { return; }; let id = self.id.clone();
+            let Some(browser) = browser.cloned() else { return; };
+            let id = self.id.clone();
+            let generation = self.generation;
             later(0, move |core| {
                 let identifier = browser.identifier();
                 core.browsers.insert(identifier, browser.clone());
-                if id == "ui" { core.ui_pending = false; }
-                let canceled = core.canceled.remove(&id);
-                if core.creating.remove(&id) {
-                    if core.closing || canceled || (id != "glance" && core.model.tab(&id).is_none()) || (id == "glance" && core.model.state.glance.is_none()) {
-                        core.closing_browsers.insert(identifier);
-                        close_child(&browser);
-                    } else {
-                        let url = core.pending_urls.remove(&id);
-                        if let (Some(url), Some(frame)) = (url, browser.main_frame()) {
+                let exists = (id == "glance" && core.model.state.glance.is_some())
+                    || (id != "glance" && core.model.tab(&id).is_some());
+                match core
+                    .lifecycle
+                    .on_after_created(&id, generation, identifier, core.closing, exists)
+                {
+                    CreatedAction::Attach { pending_url } => {
+                        if let (Some(url), Some(frame)) = (pending_url, browser.main_frame()) {
                             if CefString::from(&frame.url()).to_string() != url {
                                 frame.load_url(Some(&CefString::from(url.as_str())));
                             }
                         }
                         core.content.insert(id, Content { browser, registration: None });
-                        let _ = core.sync(); core.changed();
+                        let _ = core.sync();
+                        core.changed();
                     }
-                } else if core.closing {
-                    core.closing_browsers.insert(identifier);
-                    if let Some(host) = browser.host() { host.close_browser(1); }
+                    CreatedAction::CloseChild => close_child(&browser),
+                    CreatedAction::CloseHost => {
+                        if let Some(host) = browser.host() {
+                            host.close_browser(1);
+                        }
+                    }
+                    CreatedAction::Ignore => {}
                 }
             });
         }
@@ -1978,8 +2223,14 @@ wrap_life_span_handler! {
             later(0, move |core| {
                 core.browsers.remove(&identifier);
                 core.page_signals.retain(|(browser, _, _)| *browser != identifier);
-                let requested = core.closing_browsers.remove(&identifier);
-                if core.content.get(&id).is_some_and(|entry| entry.browser.identifier() == identifier) {
+                let tab_wants_live = core
+                    .model
+                    .tab(&id)
+                    .is_some_and(|tab| tab.sleep != SleepState::Discarded);
+                let closed = core
+                    .lifecycle
+                    .on_before_close(&id, identifier, core.closing, tab_wants_live);
+                if closed.removed_active {
                     core.content.remove(&id);
                     core.pids.remove(&id);
                     core.downloads.remove(&id);
@@ -1988,16 +2239,25 @@ wrap_life_span_handler! {
                     core.model.devtools.remove(&id);
                     core.model.unsaved.remove(&id);
                     if let Some(tab) = core.model.tab_mut(&id) {
-                        tab.loading = false;
+                        if !closed.should_recreate {
+                            tab.loading = false;
+                        }
                         tab.audible = false;
-                        if !requested { tab.sleep = SleepState::Discarded; }
+                        if !closed.requested {
+                            tab.sleep = SleepState::Discarded;
+                        }
                     }
                 }
-                if id == "ui" { core.ui = None; core.close_all(); }
+                if id == "ui" {
+                    core.ui = None;
+                    core.close_all();
+                }
                 if core.closing {
-                    if core.browsers.is_empty() && core.creating.is_empty() && !core.ui_pending { quit_message_loop(); }
+                    if core.lifecycle.can_quit() {
+                        quit_message_loop();
+                    }
                 } else {
-                    if core.model.tab(&id).is_some_and(|tab| tab.sleep != SleepState::Discarded) {
+                    if closed.should_recreate {
                         let _ = core.ensure(&id);
                     }
                     let _ = core.sync();
@@ -2063,7 +2323,12 @@ wrap_display_handler! {
         fn on_media_access_change(&self, browser: Option<&mut Browser>, video: i32, audio: i32) {
             let id = self.id.clone();
             let identifier = browser.map(|browser| browser.identifier());
-            later(0, move |core| { if !core.current_browser(&id, identifier) { return; } if video != 0 || audio != 0 { core.model.capturing.insert(id.clone()); core.wake_protected(&id); } else { core.model.capturing.remove(&id); } });
+            later(0, move |core| {
+                if !core.current_browser(&id, identifier) { return; }
+                if handle_media_access(core, &id, video != 0 || audio != 0) {
+                    core.changed();
+                }
+            });
         }
         fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, urls: Option<&mut CefStringList>) {
             let icon = urls.and_then(|urls| urls.clone().into_iter().next()).map(|s| s.to_string()).unwrap_or_default(); let id = self.id.clone();
@@ -2099,9 +2364,14 @@ wrap_request_handler! {
             router().on_before_browse(browser.cloned(), frame.cloned()); 0
         }
         fn on_render_process_terminated(&self, browser: Option<&mut Browser>, _status: TerminationStatus, _code: i32, _error: Option<&CefString>) {
+            let identifier = browser.as_deref().map(|browser| browser.identifier());
             router().on_render_process_terminated(browser.cloned());
             let id = self.id.clone();
-            later(0, move |core| { core.pids.remove(&id); });
+            later(0, move |core| {
+                if id == "ui" || core.current_browser(&id, identifier) {
+                    core.pids.remove(&id);
+                }
+            });
         }
         fn resource_request_handler(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _request: Option<&mut Request>, _navigation: i32, _download: i32, _initiator: Option<&CefString>, _disable: Option<&mut i32>) -> Option<ResourceRequestHandler> {
             // shortcut: per-tab network counts completed response bodies and upload bodies only, switch to CDP Network events if streaming or header bytes matter
@@ -2318,5 +2588,227 @@ mod tests {
         let parts = split_rects(&rect, 3, "row", &[1.0, 2.0, 1.0]);
         assert_eq!(parts.iter().map(|r| r.width).sum::<i32>(), rect.width);
         assert_eq!(parts[2].x + parts[2].width, rect.x + rect.width);
+    }
+
+    #[test]
+    fn wake_while_closing_waits_for_before_close_and_recreates() {
+        let mut lifecycle = Lifecycle::default();
+        let EnsureAction::Create(gen1) = lifecycle.begin_ensure("t1", "https://a.example") else {
+            panic!("expected create");
+        };
+        assert_eq!(
+            lifecycle.on_after_created("t1", gen1, 10, false, true),
+            CreatedAction::Attach { pending_url: None }
+        );
+        assert_eq!(lifecycle.live_browser_id("t1"), Some(10));
+        assert_eq!(lifecycle.begin_close("t1"), Some(10));
+        assert_eq!(lifecycle.live_browser_id("t1"), None);
+        assert!(!lifecycle.is_current_browser("t1", Some(10)));
+        assert_eq!(
+            lifecycle.begin_ensure("t1", "https://a.example"),
+            EnsureAction::Defer
+        );
+        let closed = lifecycle.on_before_close("t1", 10, false, false);
+        assert_eq!(
+            closed,
+            ClosedAction {
+                removed_active: true,
+                requested: true,
+                should_recreate: true,
+            }
+        );
+        let EnsureAction::Create(gen2) = lifecycle.begin_ensure("t1", "https://a.example") else {
+            panic!("expected recreate");
+        };
+        assert_ne!(gen1, gen2);
+        assert_eq!(
+            lifecycle.on_after_created("t1", gen2, 20, false, true),
+            CreatedAction::Attach { pending_url: None }
+        );
+        assert_eq!(lifecycle.live_browser_id("t1"), Some(20));
+
+        assert_eq!(lifecycle.begin_close("t1"), Some(20));
+        assert_eq!(
+            lifecycle.begin_ensure("t1", "https://a.example"),
+            EnsureAction::Defer
+        );
+        assert_eq!(lifecycle.begin_close("t1"), None);
+        let closed = lifecycle.on_before_close("t1", 20, false, false);
+        assert_eq!(
+            closed,
+            ClosedAction {
+                removed_active: true,
+                requested: true,
+                should_recreate: false,
+            }
+        );
+    }
+
+    #[test]
+    fn canceled_creation_then_wake_waits_for_close_without_clobbering_new_browser() {
+        let mut lifecycle = Lifecycle::default();
+        let EnsureAction::Create(gen1) = lifecycle.begin_ensure("t1", "https://a.example") else {
+            panic!("expected create");
+        };
+        assert_eq!(lifecycle.begin_close("t1"), None);
+        assert_eq!(
+            lifecycle.begin_ensure("t1", "https://b.example"),
+            EnsureAction::Defer
+        );
+        assert_eq!(
+            lifecycle.on_after_created("t1", gen1, 10, false, true),
+            CreatedAction::CloseChild
+        );
+        assert_eq!(
+            lifecycle.begin_ensure("t1", "https://b.example"),
+            EnsureAction::Defer
+        );
+        let closed = lifecycle.on_before_close("t1", 10, false, true);
+        assert_eq!(
+            closed,
+            ClosedAction {
+                removed_active: false,
+                requested: true,
+                should_recreate: true,
+            }
+        );
+        let EnsureAction::Create(gen2) = lifecycle.begin_ensure("t1", "https://b.example") else {
+            panic!("expected recreate");
+        };
+        assert_eq!(
+            lifecycle.on_after_created("t1", gen2, 20, false, true),
+            CreatedAction::Attach { pending_url: None }
+        );
+        let stale = lifecycle.on_before_close("t1", 10, false, true);
+        assert!(!stale.removed_active);
+        assert_eq!(lifecycle.live_browser_id("t1"), Some(20));
+    }
+
+    #[test]
+    fn pending_navigation_applies_only_to_matching_creation() {
+        let mut lifecycle = Lifecycle::default();
+        let EnsureAction::Create(gen1) = lifecycle.begin_ensure("t1", "https://a.example") else {
+            panic!("expected create");
+        };
+        lifecycle.queue_navigation("t1", "https://a.example");
+        lifecycle.queue_navigation("t1", "https://b.example");
+        lifecycle.queue_navigation("t1", "https://c.example");
+        assert_eq!(
+            lifecycle.on_after_created("t1", gen1, 10, false, true),
+            CreatedAction::Attach {
+                pending_url: Some("https://c.example".into()),
+            }
+        );
+
+        let EnsureAction::Create(gen2) = lifecycle.begin_ensure("t2", "https://a.example") else {
+            panic!("expected create");
+        };
+        lifecycle.queue_navigation("t2", "https://b.example");
+        lifecycle.cancel_creation("t2");
+        assert_eq!(
+            lifecycle.on_after_created("t2", gen2, 11, false, true),
+            CreatedAction::CloseChild
+        );
+        let closed = lifecycle.on_before_close("t2", 11, false, false);
+        assert!(!closed.should_recreate);
+
+        let EnsureAction::Create(gen3) = lifecycle.begin_ensure("t2", "https://d.example") else {
+            panic!("expected create");
+        };
+        lifecycle.queue_navigation("t2", "https://e.example");
+        assert_eq!(
+            lifecycle.on_after_created("t2", gen2, 12, false, true),
+            CreatedAction::CloseChild
+        );
+        assert_eq!(
+            lifecycle.on_after_created("t2", gen3, 13, false, true),
+            CreatedAction::Attach {
+                pending_url: Some("https://e.example".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn shutdown_predicate_waits_for_ui_pending_and_browsers() {
+        let mut lifecycle = Lifecycle::default();
+        lifecycle.ui_pending = true;
+        assert!(!lifecycle.can_quit());
+        assert_eq!(
+            lifecycle.on_after_created("ui", 0, 1, true, false),
+            CreatedAction::CloseHost
+        );
+        assert!(!lifecycle.ui_pending);
+        assert!(!lifecycle.can_quit());
+        lifecycle.on_before_close("ui", 1, true, false);
+        assert!(lifecycle.can_quit());
+
+        let EnsureAction::Create(gen1) = lifecycle.begin_ensure("t1", "https://a.example") else {
+            panic!("expected create");
+        };
+        assert!(!lifecycle.can_quit());
+        assert_eq!(
+            lifecycle.on_after_created("t1", gen1, 2, true, true),
+            CreatedAction::CloseChild
+        );
+        assert!(!lifecycle.can_quit());
+        lifecycle.on_before_close("t1", 2, true, false);
+        assert!(lifecycle.can_quit());
+    }
+
+    #[test]
+    fn media_access_change_wakes_throttled_and_frozen_tabs_immediately() {
+        struct MockHost {
+            model: Model,
+            calls: Vec<(String, String)>,
+        }
+        impl SleepHost for MockHost {
+            fn model(&self) -> &Model {
+                &self.model
+            }
+            fn model_mut(&mut self) -> &mut Model {
+                &mut self.model
+            }
+            fn set_hidden(&mut self, id: &str, hidden: bool) -> Result<(), String> {
+                self.calls.push((id.into(), format!("hidden:{hidden}")));
+                Ok(())
+            }
+            fn lifecycle(&mut self, id: &str, state: &str) -> Result<(), String> {
+                self.calls.push((id.into(), format!("lifecycle:{state}")));
+                Ok(())
+            }
+            fn close_browser(&mut self, id: &str) -> Result<(), String> {
+                self.calls.push((id.into(), "close".into()));
+                Ok(())
+            }
+            fn create_browser(&mut self, id: &str) -> Result<(), String> {
+                self.calls.push((id.into(), "create".into()));
+                Ok(())
+            }
+        }
+
+        for state in [SleepState::Throttled, SleepState::Frozen] {
+            let mut model = Model::default();
+            let id = model.new_tab("https://meet.example", "home", false);
+            model.tab_mut(&id).unwrap().sleep = state;
+            let mut host = MockHost {
+                model,
+                calls: Vec::new(),
+            };
+            assert!(handle_media_access(&mut host, &id, true));
+            assert!(host.model.capturing.contains(&id));
+            assert_eq!(host.model.tab(&id).unwrap().sleep, SleepState::Live);
+            assert_eq!(
+                host.calls,
+                vec![
+                    (id.clone(), "lifecycle:active".into()),
+                    (id.clone(), "hidden:false".into()),
+                ]
+            );
+            host.calls.clear();
+            assert!(!handle_media_access(&mut host, &id, true));
+            assert!(host.calls.is_empty());
+            assert!(!handle_media_access(&mut host, &id, false));
+            assert!(!host.model.capturing.contains(&id));
+        }
     }
 }
