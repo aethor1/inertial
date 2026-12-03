@@ -47,6 +47,9 @@ jobs:
       - name: Test
         run: |
           $env:PATH = "$env:GITHUB_WORKSPACE\target\debug;$env:PATH"
+          $cef = Get-ChildItem -Path $env:CEF_PATH, "$env:GITHUB_WORKSPACE\target\debug\build" -Recurse -Filter libcef.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $cef) { throw "libcef.dll not found" }
+          $env:PATH = "$($cef.DirectoryName);$env:PATH"
           cargo test --workspace --locked --no-fail-fast 2>&1 | Tee-Object -FilePath test.log
           $code = $LASTEXITCODE
           Select-String -CaseSensitive -Path test.log -Pattern 'panicked at|^test .* FAILED|^error|exit code|STATUS_|^---- ' | Select-Object -First 30 | ForEach-Object { Write-Output "::error::$($_.Line)" }
