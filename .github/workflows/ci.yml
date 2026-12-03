@@ -54,3 +54,62 @@ jobs:
           $code = $LASTEXITCODE
           Select-String -CaseSensitive -Path test.log -Pattern 'panicked at|^test .* FAILED|^error|exit code|STATUS_|^---- ' | Select-Object -First 30 | ForEach-Object { Write-Output "::error::$($_.Line)" }
           exit $code
+
+  smoke:
+    runs-on: windows-latest
+    outputs:
+      fresh_ms: ${{ steps.smoke.outputs.fresh_ms }}
+      restore_ms: ${{ steps.smoke.outputs.restore_ms }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.CEF_PATH }}
+          key: ${{ runner.os }}-cef-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cef-
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Ensure Ninja
+        run: |
+          if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Release build
+        run: cargo build --release -p inertial -p inertial-cli --locked
+      - name: Package
+        run: pwsh scripts/package.ps1 -SkipBuild
+      - name: Smoke
+        id: smoke
+        run: |
+          $dir = "$env:RUNNER_TEMP\smoke-profile"
+          pwsh -File scripts/smoke.ps1 -ProfileDir $dir -Keep 2>&1 | Tee-Object -FilePath smoke.txt
+          $code = $LASTEXITCODE
+          $text = Get-Content -Raw smoke.txt
+          $fresh = [regex]::Match($text, 'cold start \(fresh profile\)\s+PASS\s+wall (\d+) ms').Groups[1].Value
+          $restore = [regex]::Match($text, 'cold start \(restore\)\s+PASS\s+wall (\d+) ms').Groups[1].Value
+          "fresh_ms=$fresh" >> $env:GITHUB_OUTPUT
+          "restore_ms=$restore" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Force smoke-out | Out-Null
+          Copy-Item smoke.txt smoke-out/
+          Get-ChildItem $dir -File -Include *.log, *.txt -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "$dir\profile\*" } | Copy-Item -Destination smoke-out/
+          $boot = Get-ChildItem smoke-out -Filter *.log | Get-Content | Select-String '^(boot|ready)'
+          @('## Smoke', '', "Cold start: fresh profile **$fresh ms**, restore **$restore ms**", '', '```', $text.Trim(), '', ($boot -join "`n"), '```') -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          exit $code
+      - name: Window controls
+        if: always() && steps.smoke.outcome != 'skipped'
+        run: |
+          pwsh -File scripts/window.ps1 2>&1 | Tee-Object -FilePath smoke-out/window.txt
+          $code = $LASTEXITCODE
+          @('## Window controls', '', '```', (Get-Content -Raw smoke-out/window.txt).Trim(), '```') -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          exit $code
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: smoke
+          path: smoke-out

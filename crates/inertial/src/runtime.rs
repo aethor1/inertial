@@ -992,6 +992,12 @@ impl Core {
         let before = self.model.state.active_tab.clone();
         match cmd {
             "internal.ready" => {
+                if !self.ready {
+                    log_line(
+                        &self.data,
+                        &format!("boot ui-loaded {}", platform::process_age_ms()),
+                    );
+                }
                 self.emit("state", &serde_json::to_value(&self.model.state).unwrap());
                 if !self.ready {
                     if let Some(frame) = self
@@ -2514,7 +2520,7 @@ wrap_window_delegate! {
                 window.add_child_view(Some(&mut view));
                 window.show();
                 let window = window.clone();
-                later(0, move |core| { core.window = Some(window); let _ = core.sync(); core.changed(); });
+                later(0, move |core| { log_line(&core.data, &format!("boot window {}", platform::process_age_ms())); core.window = Some(window); let _ = core.sync(); core.changed(); });
             }
         }
         fn on_window_bounds_changed(&self, window: Option<&mut Window>, _bounds: Option<&Rect>) {
@@ -2979,6 +2985,10 @@ pub fn run() -> Result<(), String> {
         log_line(&data, &warning);
     }
     *extensions.lock().unwrap() = load_paths;
+    log_line(
+        &data,
+        &format!("boot pre-init {}", platform::process_age_ms()),
+    );
     CORE.with(|cell| *cell.borrow_mut() = Some(Core::new(model, data.clone())));
     let profile = CefString::from(data.join("profile").to_string_lossy().as_ref());
     // shortcut: single executable runs without the CEF bootstrap sandbox, enable sandbox when packaging bootstrap support
@@ -2998,6 +3008,10 @@ pub fn run() -> Result<(), String> {
     {
         return Err("CEF initialization failed".into());
     }
+    log_line(
+        &data,
+        &format!("boot cef-init {}", platform::process_age_ms()),
+    );
     match launch::start(|urls, done| {
         later(0, move |core| {
             core.open_external_urls(urls);
