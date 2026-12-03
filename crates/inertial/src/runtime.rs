@@ -796,7 +796,7 @@ impl Core {
         }
     }
     fn sync(&mut self) -> Result<(), String> {
-        if self.closing || !self.ready {
+        if self.closing {
             return Ok(());
         }
         let canceled: Vec<_> = self
@@ -1443,9 +1443,6 @@ impl Core {
             return;
         }
         self.ready = true;
-        if let Err(error) = self.sync() {
-            eprintln!("first tab: {error}");
-        }
         if let Err(error) = self.model.load_settings(&self.data) {
             eprintln!("load settings: {error}");
         }
