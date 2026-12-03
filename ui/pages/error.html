@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Page Error — Inertial</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23991b1b'/%3E%3Cpath fill='none' stroke='%23fee2e2' stroke-width='2.2' stroke-linecap='round' d='M12 7.5v5.5M12 16.5h.01'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="./pages.css">
+</head>
+<body>
+  <main class="page-center">
+    <section class="card status-card" aria-labelledby="error-heading">
+      <div class="status-top">
+        <div id="error-icon" class="status-icon-box danger" aria-hidden="true"></div>
+        <div class="status-headings">
+          <h1 id="error-heading" class="status-title">This page couldn't be loaded</h1>
+          <div class="page-actions">
+            <span id="error-code-pill" class="pill mono" hidden></span>
+          </div>
+        </div>
+      </div>
+
+      <p id="error-desc" class="status-desc"></p>
+
+      <div id="error-url" class="url-box" hidden></div>
+
+      <div class="status-footer">
+        <span class="muted">Check the address or connection and try again.</span>
+        <button id="retry-btn" type="button" class="btn btn-accent" autofocus>Retry</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="../mock.js"></script>
+  <script type="module" src="./error.js"></script>
+</body>
+</html>

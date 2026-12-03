@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agent Control — Inertial</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230f172a'/%3E%3Crect x='5' y='7.5' width='14' height='10.5' rx='3' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath stroke='%2338bdf8' stroke-width='2' stroke-linecap='round' d='M12 4v3.5M9 12.5h.01M15 12.5h.01M9.5 15.2h5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="./pages.css">
+</head>
+<body>
+  <main class="page-shell">
+    <header class="page-header">
+      <div>
+        <div class="page-title-group">
+          <h1 class="page-title">Agent Control</h1>
+          <span id="agent-status-pill" class="pill">Off</span>
+        </div>
+        <p class="page-subtitle">Local named-pipe interface for CLI browser automation.</p>
+      </div>
+    </header>
+
+    <section class="card agent-banner" aria-label="Agent pipe status">
+      <div class="agent-banner-info">
+        <span class="section-label">Named pipe</span>
+        <div class="agent-pipe-row">
+          <code id="agent-pipe" class="agent-pipe">Not active</code>
+        </div>
+      </div>
+
+      <div class="agent-toggle-group">
+        <span id="agent-toggle-label" class="muted">Disabled</span>
+        <button id="agent-toggle" type="button" class="switch" role="switch" aria-checked="false" aria-label="Toggle agent control">
+          <span class="switch-thumb"></span>
+        </button>
+      </div>
+    </section>
+
+    <section class="section-block" aria-label="Active agent windows">
+      <div class="page-header">
+        <h2 class="section-label">Active agent windows</h2>
+        <span id="windows-count" class="pill">0</span>
+      </div>
+      <div id="windows-list" class="list-stack" hidden></div>
+      <div id="windows-empty" class="empty-card">
+        <h3 class="empty-title">No active agent windows</h3>
+        <p class="empty-desc">Tabs opened by the CLI appear here with their tab IDs and stay awake while agent-owned.</p>
+      </div>
+    </section>
+
+    <section class="section-block" aria-label="Recent CLI commands">
+      <div class="page-header">
+        <h2 class="section-label">Recent CLI commands</h2>
+        <span id="commands-count" class="pill">0</span>
+      </div>
+      <div id="commands-list" class="cmd-list" hidden></div>
+      <div id="commands-empty" class="empty-card">
+        <h3 class="empty-title">No recent commands</h3>
+        <p class="empty-desc">The last 50 commands sent over the local pipe will appear here newest first.</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="../mock.js"></script>
+  <script type="module" src="./agents.js"></script>
+</body>
+</html>

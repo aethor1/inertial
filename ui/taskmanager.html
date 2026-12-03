@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Task Manager — Inertial</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230f172a'/%3E%3Cpolyline fill='none' stroke='%2338bdf8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' points='4,14 8,14 10,8 13.5,16.5 16,11.5 20,11.5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./taskmanager.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="title-group">
+        <div class="title-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d="M1.5 9.5H4.2L6.1 4L8.6 12L10.6 7.5H14.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <h1 class="title">Task Manager</h1>
+        <span id="proc-count" class="pill count-pill">0 processes</span>
+        <span id="power-pill" class="pill power-pill" hidden>Battery saver</span>
+      </div>
+      <div class="controls">
+        <label class="search-box" aria-label="Filter processes">
+          <svg class="search-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.75" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M10.75 10.75L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <input id="filter-input" type="search" placeholder="Filter by name, kind, or PID" aria-label="Filter processes" autocomplete="off" spellcheck="false">
+          <button type="button" id="filter-clear" class="icon-clear" aria-label="Clear filter" hidden>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M3 3L9 9M9 3L3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </label>
+      </div>
+    </header>
+
+    <section class="summary-grid" aria-label="Resource summary">
+      <div class="summary-card">
+        <span class="summary-label">Total CPU</span>
+        <strong id="sum-cpu" class="summary-value num">0.0%</strong>
+        <span id="sum-procs" class="summary-sub num">0 active</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Memory</span>
+        <strong id="sum-ws" class="summary-value num">0 B</strong>
+        <span id="sum-priv" class="summary-sub num">Private 0 B</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">GPU</span>
+        <strong id="sum-gpu-mem" class="summary-value num">0 B</strong>
+        <span id="sum-gpu-eng" class="summary-sub num">Engine 0.0%</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Disk &amp; Network</span>
+        <strong id="sum-io" class="summary-value num">0 B/s</strong>
+        <span id="sum-net" class="summary-sub num">Net —</span>
+      </div>
+    </section>
+
+    <main class="table-shell">
+      <div class="table-wrap" role="region" aria-label="Running processes" tabindex="0">
+        <table id="task-table">
+          <thead>
+            <tr>
+              <th scope="col" class="col-name sticky-col" data-col="name" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="name">
+                  <span>Name</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-kind" data-col="kind" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="kind">
+                  <span>Kind</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-sleep" data-col="sleep" aria-sort="none">
+                <button type="button" class="sort-btn" data-sort="sleep">
+                  <span>Sleep</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="cpu" aria-sort="descending">
+                <button type="button" class="sort-btn sort-num" data-sort="cpu">
+                  <span>CPU %</span>
+                  <span class="sort-arrow" aria-hidden="true">▼</span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="workingSet" aria-sort="none">
+                <button type="button" class="sort-btn sort-num" data-sort="workingSet">
+                  <span>Working set</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="privateBytes" aria-sort="none">
+                <button type="button" class="sort-btn sort-num" data-sort="privateBytes">
+                  <span>Private bytes</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="gpuDedicated" aria-sort="none">
+                <button type="button" class="sort-btn sort-num" data-sort="gpuDedicated">
+                  <span>GPU dedicated</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="gpuShared" aria-sort="none">
+                <button type="button" class="sort-btn sort-num" data-sort="gpuShared">
+                  <span>GPU shared</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="gpuEngine" aria-sort="none">
+                <button type="button" class="sort-btn sort-num" data-sort="gpuEngine">
+                  <span>GPU engine %</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="diskIo" aria-sort="none">
+                <button type="button" class="sort-btn sort-num" data-sort="diskIo">
+                  <span>Disk I/O</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="network" aria-sort="none">
+                <button type="button" class="sort-btn sort-num" data-sort="network">
+                  <span>Network</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="pid" aria-sort="none">
+                <button type="button" class="sort-btn sort-num" data-sort="pid">
+                  <span>PID</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-num" data-col="uptimeSec" aria-sort="none">
+                <button type="button" class="sort-btn sort-num" data-sort="uptimeSec">
+                  <span>Uptime</span>
+                  <span class="sort-arrow" aria-hidden="true"></span>
+                </button>
+              </th>
+              <th scope="col" class="col-spark">
+                <span class="th-static">CPU 60s</span>
+              </th>
+              <th scope="col" class="col-actions">
+                <span class="th-static">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody id="task-body"></tbody>
+          <tfoot id="task-foot">
+            <tr class="totals-row">
+              <th scope="row" class="col-name sticky-col" id="tot-name">Totals</th>
+              <td class="col-kind muted">—</td>
+              <td class="col-sleep muted">—</td>
+              <td class="col-num num" id="tot-cpu">0.0%</td>
+              <td class="col-num num" id="tot-ws">0 B</td>
+              <td class="col-num num" id="tot-priv">0 B</td>
+              <td class="col-num num" id="tot-gpu-ded">0 B</td>
+              <td class="col-num num" id="tot-gpu-sh">0 B</td>
+              <td class="col-num num" id="tot-gpu-eng">0.0%</td>
+              <td class="col-num num" id="tot-io">0 B/s</td>
+              <td class="col-num num muted" id="tot-net">—</td>
+              <td class="col-num mono muted">—</td>
+              <td class="col-num num muted">—</td>
+              <td class="col-spark">
+                <canvas id="tot-spark" class="sparkline" width="84" height="22" aria-label="Total CPU usage last 60 seconds"></canvas>
+              </td>
+              <td class="col-actions"></td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <div id="empty-state" class="empty-state" hidden>Waiting for process metrics…</div>
+    </main>
+  </div>
+
+  <script src="./mock.js"></script>
+  <script type="module" src="./taskmanager.js"></script>
+</body>
+</html>

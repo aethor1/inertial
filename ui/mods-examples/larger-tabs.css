@@ -1,0 +1,53 @@
+:root {
+  --tab-height: 42px;
+  --font-size: 14.5px;
+  --font-size-sm: 13px;
+  --icon-size: 18px;
+}
+
+.tab-item {
+  padding: 0 10px;
+  gap: 8px;
+}
+
+.tab-main {
+  gap: 8px;
+}
+
+.tab-title {
+  font-size: var(--font-size);
+}
+
+.favicon,
+.favicon img,
+.favicon-letter {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+}
+
+.favicon-letter {
+  font-size: 12px;
+}
+
+.tab-close {
+  width: 24px;
+  height: 24px;
+}
+
+.folder-row {
+  height: 36px;
+  padding: 0 10px;
+}
+
+.folder-name {
+  font-size: 13.5px;
+}
+
+.essential-tile {
+  height: 48px;
+}
+
+.new-tab-btn {
+  height: 40px;
+}

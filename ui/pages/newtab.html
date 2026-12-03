@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>New Tab</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%234f46e5'/%3E%3Ccircle cx='12' cy='12' r='5.5' fill='none' stroke='%23e0e7ff' stroke-width='2'/%3E%3Ccircle cx='12' cy='12' r='2' fill='%23e0e7ff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="./pages.css">
+</head>
+<body class="page-newtab">
+  <main class="page-center">
+    <div class="newtab-wrap">
+      <div class="newtab-top">
+        <div id="ws-badge" class="ws-badge" hidden>
+          <span class="ws-badge-dot" aria-hidden="true"></span>
+          <span id="ws-name"></span>
+        </div>
+
+        <form id="search-form" class="search-form" role="search" novalidate>
+          <svg class="search-form-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7.2" cy="7.2" r="4.6"/>
+            <path d="M10.7 10.7L14 14"/>
+          </svg>
+          <input id="search-input" class="search-input" type="text" placeholder="Search or enter address" autocomplete="off" spellcheck="false" autofocus aria-label="Search or enter address">
+          <span class="search-hint" aria-hidden="true">Enter</span>
+        </form>
+      </div>
+
+      <section id="essentials-section" class="section-block" aria-label="Essentials" hidden>
+        <h2 class="section-label">Essentials</h2>
+        <div id="essentials-grid" class="essentials-row"></div>
+      </section>
+
+      <section id="recent-section" class="section-block" aria-label="Recent tabs" hidden>
+        <h2 class="section-label">Recent</h2>
+        <div id="recent-list" class="recent-grid"></div>
+      </section>
+    </div>
+  </main>
+
+  <script src="../mock.js"></script>
+  <script type="module" src="./newtab.js"></script>
+</body>
+</html>

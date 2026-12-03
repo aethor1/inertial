@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sleeping Tab</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%231e293b'/%3E%3Cpath fill='%2393c5fd' d='M16.5 14.2A6 6 0 0 1 9.8 7.5a6.2 6.2 0 1 0 6.7 6.7Z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="./pages.css">
+</head>
+<body>
+  <div id="shot-backdrop" class="sleeping-backdrop" hidden>
+    <img id="shot-bg" class="sleeping-shot" alt="">
+  </div>
+
+  <main class="page-center">
+    <section class="card status-card" aria-labelledby="tab-title">
+      <div class="status-top">
+        <div id="favicon-slot"></div>
+        <div class="status-headings">
+          <h1 id="tab-title" class="status-title">Sleeping Tab</h1>
+          <span class="pill pill-accent">Sleeping to save memory</span>
+        </div>
+      </div>
+
+      <div id="shot-card" class="shot-preview-wrap" hidden>
+        <img id="shot-img" alt="">
+      </div>
+
+      <div id="tab-url" class="url-box" hidden></div>
+
+      <p class="status-desc">This tab was paused in the background to free CPU, RAM, and GPU memory. Restore it to continue where you left off.</p>
+
+      <div class="status-footer">
+        <span class="muted">Restores automatically when focused</span>
+        <button id="restore-btn" type="button" class="btn btn-accent">Restore</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="../mock.js"></script>
+  <script type="module" src="./sleeping.js"></script>
+</body>
+</html>

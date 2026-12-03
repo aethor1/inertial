@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Inertial</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%234f46e5'/%3E%3Ccircle cx='12' cy='12' r='5.5' fill='none' stroke='%23e0e7ff' stroke-width='2'/%3E%3Ccircle cx='12' cy='12' r='2' fill='%23e0e7ff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+  <style id="ws-theme"></style>
+  <script src="./mock.js"></script>
+</head>
+<body>
+  <div id="compact-hotzone" aria-hidden="true"></div>
+  <div id="shell">
+    <aside id="sidebar" aria-label="Browser sidebar">
+      <div class="sidebar-top">
+        <button id="workspace-header-btn" type="button" class="workspace-header" aria-haspopup="menu" aria-expanded="false" aria-label="Workspace menu">
+          <span id="workspace-icon" class="workspace-icon"></span>
+          <span id="workspace-name" class="workspace-name">Workspace</span>
+          <span id="agent-pill" class="agent-pill" hidden>Agent</span>
+          <span id="workspace-chevron" class="workspace-chevron"></span>
+        </button>
+      </div>
+
+      <section id="essentials-section" class="essentials-grid" aria-label="Essentials"></section>
+
+      <div id="tabs-scroll" class="tabs-scroll" role="tree" aria-label="Tabs">
+        <section id="pinned-section" class="tab-group" role="group" aria-label="Pinned tabs" hidden></section>
+        <section id="folders-section" class="tab-group" role="group" aria-label="Folders"></section>
+        <section id="regular-section" class="tab-group" role="group" aria-label="Tabs"></section>
+      </div>
+
+      <div class="sidebar-actions">
+        <button id="new-tab-btn" type="button" class="new-tab-btn" aria-label="New tab">
+          <span id="new-tab-icon"></span>
+          <span>New Tab</span>
+        </button>
+      </div>
+
+      <footer class="sidebar-footer">
+        <nav id="workspace-dots" class="workspace-dots" role="radiogroup" aria-label="Workspaces"></nav>
+        <div class="sidebar-tools">
+          <button id="btn-mods" type="button" class="icon-btn" aria-label="Mods" title="Mods"></button>
+          <button id="btn-taskmgr" type="button" class="icon-btn" aria-label="Task Manager" title="Task Manager (Shift+Esc)"></button>
+          <button id="btn-settings" type="button" class="icon-btn" aria-label="Settings" title="Settings"></button>
+        </div>
+      </footer>
+
+      <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"></div>
+    </aside>
+
+    <main id="workspace-stage">
+      <header id="toolbar" aria-label="Navigation toolbar">
+        <div class="nav-controls">
+          <button id="btn-back" type="button" class="icon-btn" aria-label="Back" title="Back"></button>
+          <button id="btn-forward" type="button" class="icon-btn" aria-label="Forward" title="Forward"></button>
+          <button id="btn-reload" type="button" class="icon-btn" aria-label="Reload" title="Reload"></button>
+        </div>
+
+        <button id="url-bar-btn" type="button" class="url-bar" aria-label="Address bar and command palette">
+          <span id="url-bar-icon" class="url-bar-icon"></span>
+          <span id="url-bar-text" class="url-bar-text">Search or enter URL</span>
+          <span class="url-bar-shortcut">Ctrl+L</span>
+        </button>
+
+        <div class="toolbar-controls">
+          <button id="btn-split" type="button" class="icon-btn" aria-label="Split view layout" aria-haspopup="menu" aria-expanded="false" title="Split view"></button>
+          <button id="btn-compact" type="button" class="icon-btn" aria-label="Toggle compact mode" aria-pressed="false" title="Compact mode (Ctrl+Alt+C)"></button>
+        </div>
+      </header>
+
+      <div id="content" class="content-region" aria-label="Web content">
+        <div id="split-layer" class="split-layer" hidden></div>
+        <div id="glance-layer" class="glance-layer" hidden></div>
+      </div>
+    </main>
+  </div>
+
+  <div id="menu-root" class="menu-root" hidden></div>
+  <div id="overlay-root" class="overlay-root" hidden></div>
+  <div id="live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+:root {
+  --ws-gradient: var(--bg) !important;
+  --grain: 0 !important;
+}
+
+body::before {
+  display: none;
+}
