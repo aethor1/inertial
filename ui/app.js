@@ -15,7 +15,7 @@ import {
 
 let state = null;
 let modsList = [];
-let sidebarWidth = 260;
+let sidebarWidth = 256;
 let dragTabId = null;
 let layoutRaf = 0;
 let splitRaf = 0;
@@ -39,6 +39,9 @@ let lastAnnouncedWorkspaceId = null;
 
 let lastToolbarHasTab = null;
 let lastToolbarUrlText = "";
+let lastToolbarUrlIcon = "";
+let lastToolbarPlaceholder = null;
+let lastToolbarUrlTitle = "";
 let lastToolbarCompact = null;
 let lastToolbarSplit = null;
 
@@ -55,9 +58,6 @@ let currentRovingTreeEl = null;
 let currentRovingEssEl = null;
 let currentRovingDotEl = null;
 
-let pinnedHeaderEl = null;
-let foldersHeaderEl = null;
-let regularHeaderEl = null;
 let regularDropzoneEl = null;
 
 const colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -72,10 +72,12 @@ const el = {
   wsName: document.getElementById("workspace-name"),
   wsChevron: document.getElementById("workspace-chevron"),
   agentPill: document.getElementById("agent-pill"),
+  btnNewFolder: document.getElementById("btn-new-folder"),
   essentials: document.getElementById("essentials-section"),
   tabsScroll: document.getElementById("tabs-scroll"),
   pinned: document.getElementById("pinned-section"),
   folders: document.getElementById("folders-section"),
+  tabsDivider: document.getElementById("tabs-divider"),
   regular: document.getElementById("regular-section"),
   newTabBtn: document.getElementById("new-tab-btn"),
   newTabIcon: document.getElementById("new-tab-icon"),
@@ -321,6 +323,7 @@ function findFallbackFocus(prevList, removedEl, nextList, container) {
 
 function renderStaticIcons() {
   el.wsChevron.appendChild(createIcon("chevronDown"));
+  el.btnNewFolder.appendChild(createIcon("folderPlus"));
   el.newTabIcon.appendChild(createIcon("plus"));
   el.btnMods.appendChild(createIcon("mods"));
   el.btnTaskmgr.appendChild(createIcon("activity"));
@@ -328,41 +331,13 @@ function renderStaticIcons() {
   el.btnBack.appendChild(createIcon("back"));
   el.btnForward.appendChild(createIcon("forward"));
   el.btnReload.appendChild(createIcon("reload"));
-  el.urlBarIcon.appendChild(createIcon("search"));
   el.btnSplit.appendChild(createIcon("splitRow"));
   el.btnCompact.appendChild(createIcon("sidebar"));
 }
 
 function initTabSections() {
-  pinnedHeaderEl = document.createElement("div");
-  pinnedHeaderEl.className = "section-header";
-  const pinnedLbl = document.createElement("span");
-  pinnedLbl.textContent = "Pinned";
-  pinnedHeaderEl.appendChild(pinnedLbl);
-  el.pinned.appendChild(pinnedHeaderEl);
-
-  foldersHeaderEl = document.createElement("div");
-  foldersHeaderEl.className = "section-header";
-  const folderLbl = document.createElement("span");
-  folderLbl.textContent = "Folders";
-  const addFolderBtn = document.createElement("button");
-  addFolderBtn.type = "button";
-  addFolderBtn.className = "section-add-btn";
-  addFolderBtn.setAttribute("aria-label", "Create folder");
-  addFolderBtn.title = "Create folder";
-  addFolderBtn.appendChild(createIcon("plus"));
-  foldersHeaderEl.appendChild(folderLbl);
-  foldersHeaderEl.appendChild(addFolderBtn);
-  el.folders.appendChild(foldersHeaderEl);
-
-  regularHeaderEl = document.createElement("div");
-  regularHeaderEl.className = "section-header";
-  const regLbl = document.createElement("span");
-  regLbl.textContent = "Tabs";
-  regularHeaderEl.appendChild(regLbl);
   regularDropzoneEl = document.createElement("div");
   regularDropzoneEl.className = "regular-dropzone";
-  el.regular.appendChild(regularHeaderEl);
   el.regular.appendChild(regularDropzoneEl);
 }
 
@@ -951,15 +926,24 @@ function renderTabs() {
     visibleItems.push(row);
     pinnedNodes.push(row);
   }
-  reconcileList(el.pinned, pinnedNodes, null, pinnedHeaderEl);
+  reconcileList(el.pinned, pinnedNodes);
 
+  const foldersHidden = rootFolders.length === 0;
+  if (el.folders.hidden !== foldersHidden) {
+    el.folders.hidden = foldersHidden;
+  }
   const folderNodes = [];
   for (const folder of rootFolders) {
     folderNodes.push(
       getOrUpdateFolderBlock(folder, childFoldersMap, tabsByFolder, splitIdSet, false, visibleItems)
     );
   }
-  reconcileList(el.folders, folderNodes, null, foldersHeaderEl);
+  reconcileList(el.folders, folderNodes);
+
+  const dividerHidden = pinnedHidden && foldersHidden;
+  if (el.tabsDivider.hidden !== dividerHidden) {
+    el.tabsDivider.hidden = dividerHidden;
+  }
 
   const regularNodes = [];
   for (const t of regularTabs) {
@@ -967,7 +951,7 @@ function renderTabs() {
     visibleItems.push(row);
     regularNodes.push(row);
   }
-  reconcileList(el.regular, regularNodes, regularDropzoneEl, regularHeaderEl);
+  reconcileList(el.regular, regularNodes, regularDropzoneEl);
 
   for (const [id, entry] of tabRowMap.entries()) {
     if (!wsTabIds.has(id)) {
@@ -1026,7 +1010,8 @@ function renderWorkspaceDots() {
     const isActive = ws.id === state.activeWorkspace;
     const accent = ws.theme?.accent || "#6d8cff";
     const name = ws.name || "Workspace";
-    const sig = `${name}\0${accent}\0${isActive ? 1 : 0}`;
+    const icon = ws.icon || "globe";
+    const sig = `${name}\0${icon}\0${accent}\0${isActive ? 1 : 0}`;
 
     let entry = wsDotMap.get(ws.id);
     if (!entry) {
@@ -1036,7 +1021,7 @@ function renderWorkspaceDots() {
       dot.dataset.wsId = ws.id;
       dot.setAttribute("role", "radio");
       dot.tabIndex = -1;
-      entry = { dot, sig: "" };
+      entry = { dot, sig: "", icon: "" };
       wsDotMap.set(ws.id, entry);
     }
 
@@ -1047,6 +1032,11 @@ function renderWorkspaceDots() {
       entry.dot.title = name;
       entry.dot.setAttribute("aria-label", `Switch to ${name} workspace`);
       entry.dot.setAttribute("aria-checked", String(isActive));
+      if (entry.icon !== icon) {
+        entry.icon = icon;
+        entry.dot.textContent = "";
+        entry.dot.appendChild(createIcon(icon));
+      }
     }
 
     if (isActive) activeDotEl = entry.dot;
@@ -1084,10 +1074,47 @@ function renderWorkspaceDots() {
   lastWsDotEls = desiredNodes;
 }
 
+function formatUrlDisplay(tab) {
+  const raw = tab?.url ? String(tab.url).trim() : "";
+  if (!raw || raw === "https://start.inertial.local" || raw.startsWith("about:")) {
+    return {
+      text: "Search or enter URL",
+      icon: "search",
+      isPlaceholder: true,
+      fullUrl: ""
+    };
+  }
+  if (raw.startsWith("inertial://")) {
+    return {
+      text: raw,
+      icon: "globe",
+      isPlaceholder: false,
+      fullUrl: raw
+    };
+  }
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.replace(/^www\./, "") || raw;
+    return {
+      text: host,
+      icon: parsed.protocol === "https:" ? "lock" : "globe",
+      isPlaceholder: false,
+      fullUrl: raw
+    };
+  } catch {
+    return {
+      text: raw,
+      icon: "globe",
+      isPlaceholder: false,
+      fullUrl: raw
+    };
+  }
+}
+
 function renderToolbar() {
   const tab = activeTabObj();
   const hasTab = Boolean(tab);
-  const urlText = tab ? tab.url || tab.title : "Search or enter URL";
+  const display = formatUrlDisplay(tab);
   const isCompact = Boolean(state.compact);
   const hasSplit = Boolean(state.split);
 
@@ -1097,9 +1124,23 @@ function renderToolbar() {
     el.btnForward.disabled = !hasTab;
     el.btnReload.disabled = !hasTab;
   }
-  if (urlText !== lastToolbarUrlText) {
-    lastToolbarUrlText = urlText;
-    el.urlBarText.textContent = urlText;
+  if (display.text !== lastToolbarUrlText) {
+    lastToolbarUrlText = display.text;
+    el.urlBarText.textContent = display.text;
+  }
+  if (display.icon !== lastToolbarUrlIcon) {
+    lastToolbarUrlIcon = display.icon;
+    el.urlBarIcon.textContent = "";
+    el.urlBarIcon.appendChild(createIcon(display.icon));
+  }
+  if (display.isPlaceholder !== lastToolbarPlaceholder) {
+    lastToolbarPlaceholder = display.isPlaceholder;
+    el.urlBarBtn.classList.toggle("is-placeholder", display.isPlaceholder);
+  }
+  const urlTitle = display.fullUrl || "Search or enter URL (Ctrl+L)";
+  if (urlTitle !== lastToolbarUrlTitle) {
+    lastToolbarUrlTitle = urlTitle;
+    el.urlBarBtn.title = urlTitle;
   }
   if (isCompact !== lastToolbarCompact) {
     lastToolbarCompact = isCompact;
@@ -1499,14 +1540,16 @@ function wireSidebarDelegation() {
       }
     } else if (ev.key === "ArrowDown") {
       ev.preventDefault();
-      const down = tiles[Math.min(idx + 4, tiles.length - 1)];
+      const cols = Math.max(1, getComputedStyle(el.essentials).gridTemplateColumns.split(/\s+/).filter(Boolean).length);
+      const down = tiles[Math.min(idx + cols, tiles.length - 1)];
       if (down) {
         setRovingEssEl(down);
         down.focus();
       }
     } else if (ev.key === "ArrowUp") {
       ev.preventDefault();
-      const up = tiles[Math.max(idx - 4, 0)];
+      const cols = Math.max(1, getComputedStyle(el.essentials).gridTemplateColumns.split(/\s+/).filter(Boolean).length);
+      const up = tiles[Math.max(idx - cols, 0)];
       if (up) {
         setRovingEssEl(up);
         up.focus();
@@ -1915,6 +1958,17 @@ function wireEvents() {
     );
   });
 
+  el.btnNewFolder.addEventListener("click", () => {
+    if (!state) return;
+    openPromptDialog({
+      title: "New Folder",
+      label: "Folder Name",
+      placeholder: "Research, Reading, Docs...",
+      submitLabel: "Create",
+      onSubmit: (name) => send({ cmd: "folder.create", name, workspace: state.activeWorkspace })
+    });
+  });
+
   el.newTabBtn.addEventListener("click", () => {
     if (!state) return;
     send({ cmd: "tab.new", workspace: state.activeWorkspace });
@@ -1938,7 +1992,8 @@ function wireEvents() {
 
   el.urlBarBtn.addEventListener("click", () => {
     const tab = activeTabObj();
-    openPalette(state, tab?.url || "");
+    const initial = tab?.url && tab.url !== "https://start.inertial.local" ? tab.url : "";
+    openPalette(state, initial, { mode: "navigate" });
   });
 
   el.btnCompact.addEventListener("click", () => {
@@ -1983,7 +2038,7 @@ function wireEvents() {
         }
       );
     }
-    openMenu(items, rect.left - 140, rect.bottom + 6, el.btnSplit);
+    openMenu(items, rect.left, rect.bottom + 6, el.btnSplit);
   });
 
   el.glanceLayer.addEventListener("pointerdown", (ev) => {
@@ -2018,6 +2073,11 @@ function wireEvents() {
     if (!state?.compact) return;
     if (peekHideTimer) clearTimeout(peekHideTimer);
     peekHideTimer = setTimeout(() => {
+      const menuRoot = document.getElementById("menu-root");
+      if (menuRoot && !menuRoot.hidden) {
+        peekHideTimer = 0;
+        return;
+      }
       if (document.body.classList.contains("sidebar-peek")) {
         if (!document.body.classList.contains("battery-saver") && !reducedMotionQuery.matches) {
           el.sidebar.style.willChange = "transform, opacity";
@@ -2088,10 +2148,11 @@ function wireEvents() {
     } else if (!ev.altKey && !ev.shiftKey && key === "l") {
       ev.preventDefault();
       const tab = activeTabObj();
-      openPalette(state, tab?.url || "");
+      const initial = tab?.url && tab.url !== "https://start.inertial.local" ? tab.url : "";
+      openPalette(state, initial, { mode: "navigate" });
     } else if (!ev.altKey && !ev.shiftKey && key === "t") {
       ev.preventDefault();
-      if (state) send({ cmd: "tab.new", workspace: state.activeWorkspace });
+      if (state) openPalette(state, "", { mode: "newtab" });
     } else if (!ev.altKey && !ev.shiftKey && key === "w") {
       ev.preventDefault();
       if (state?.activeTab) send({ cmd: "tab.close", id: state.activeTab });
