@@ -1,5 +1,5 @@
 use crate::{
-    agent, agent_scripts, extensions,
+    agent, agent_scripts, extensions, launch,
     model::Model,
     pages, platform, scheme,
     sleep_hooks::{self, SleepHost},
@@ -475,6 +475,7 @@ struct Core {
     credentials: Option<agent::Credentials>,
     agent_generation: u64,
     pipe: Option<agent::AgentServer>,
+    launch_pipe: Option<launch::LaunchServer>,
     mods_watcher: Option<ModsWatcher>,
     power_notifications: Option<platform::PowerNotifications>,
     memory_watcher: Option<platform::MemoryWatcher>,
@@ -535,6 +536,7 @@ impl Core {
             credentials: None,
             agent_generation: 0,
             pipe: None,
+            launch_pipe: None,
             mods_watcher: None,
             power_notifications: None,
             memory_watcher: None,
@@ -1518,6 +1520,7 @@ impl Core {
         self.closing = true;
         self.agent_generation += 1;
         self.pipe.take();
+        self.launch_pipe.take();
         self.mods_watcher.take();
         self.power_notifications.take();
         self.memory_watcher.take();
@@ -1551,6 +1554,22 @@ impl Core {
                     host.close_browser(1);
                 }
             }
+        }
+    }
+    fn open_external_urls(&mut self, urls: Vec<String>) {
+        if self.closing {
+            return;
+        }
+        if self.window.is_none() {
+            self.model.open_launch_urls(&urls);
+            return;
+        }
+        for url in urls {
+            let _ = self.command(&json!({"cmd": "tab.new", "url": url}));
+        }
+        if let Some(window) = &self.window {
+            platform::bring_to_front(window.window_handle().0.cast());
+            window.activate();
         }
     }
     fn wake_protected(&mut self, id: &str) -> bool {
@@ -2892,12 +2911,17 @@ pub fn run() -> Result<(), String> {
     if exit >= 0 {
         std::process::exit(exit);
     }
+    let launch_urls = launch::parse_args(std::env::args_os().skip(1));
     let Some(_instance) = platform::SingleInstance::acquire()? else {
+        if launch::forward(&launch_urls).is_err() {
+            platform::focus_existing_window();
+        }
         return Ok(());
     };
     let data = platform::data_dir();
     std::fs::create_dir_all(data.join("profile")).map_err(|e| e.to_string())?;
     let mut model = Model::load(&data);
+    model.open_launch_urls(&launch_urls);
     if std::env::var_os("INERTIAL_AGENT").is_some_and(|value| value == "1") {
         model.state.agent_enabled = true;
     }
@@ -2927,6 +2951,21 @@ pub fn run() -> Result<(), String> {
     ) == 0
     {
         return Err("CEF initialization failed".into());
+    }
+    match launch::start(|urls, done| {
+        later(0, move |core| {
+            core.open_external_urls(urls);
+            let _ = done.send(());
+        });
+    }) {
+        Ok(server) => {
+            CORE.with(|cell| {
+                if let Some(core) = cell.borrow_mut().as_mut() {
+                    core.launch_pipe = Some(server);
+                }
+            });
+        }
+        Err(error) => eprintln!("launch pipe: {error}"),
     }
     run_message_loop();
     CORE.with(|cell| {

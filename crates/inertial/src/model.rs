@@ -155,9 +155,15 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing or invalid {key}"))
 }
 
+fn is_javascript_url(url: &str) -> bool {
+    url.trim_start()
+        .get(..11)
+        .is_some_and(|s| s.eq_ignore_ascii_case("javascript:"))
+}
+
 fn nav_url<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     let url = string(value, key)?;
-    if url.trim_start().get(..11).is_some_and(|s| s.eq_ignore_ascii_case("javascript:")) {
+    if is_javascript_url(url) {
         return Err("javascript: urls are not allowed".into());
     }
     Ok(url)
@@ -455,6 +461,28 @@ impl Model {
             self.agent_owned.insert(tab_id.clone());
         }
         tab_id
+    }
+
+    pub fn open_launch_urls(&mut self, urls: &[String]) {
+        let workspace = self.state.active_workspace.clone();
+        let mut opened = false;
+        for url in urls {
+            if url.trim().is_empty() || is_javascript_url(url) {
+                continue;
+            }
+            let id = self.new_tab(url, &workspace, false);
+            let _ = self.activate(&id);
+            opened = true;
+        }
+        if opened {
+            for tab in &mut self.state.tabs {
+                tab.sleep = if Some(&tab.id) == self.state.active_tab.as_ref() {
+                    SleepState::Live
+                } else {
+                    SleepState::Discarded
+                };
+            }
+        }
     }
 
     pub fn activate(&mut self, tab_id: &str) -> Result<(), String> {
@@ -1203,5 +1231,33 @@ mod tests {
         assert_eq!(restored.tab(&discarded).unwrap().url, "https://example.org/docs");
         assert_eq!(restored.tab(&err_tab).unwrap().url, "https://offline.example/");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_launch_urls_activates_last_and_keeps_only_active_tab_live() {
+        let mut model = Model::default();
+        let initial = model.state.active_tab.clone().unwrap();
+        model.open_launch_urls(&[]);
+        assert_eq!(model.state.active_tab.as_deref(), Some(initial.as_str()));
+        assert_eq!(model.tab(&initial).unwrap().sleep, SleepState::Live);
+
+        model.open_launch_urls(&[
+            "https://one.example".into(),
+            "javascript:alert(1)".into(),
+            "https://two.example".into(),
+        ]);
+        assert_eq!(model.state.tabs.len(), 3);
+        let active = model.state.active_tab.clone().unwrap();
+        assert_eq!(model.tab(&active).unwrap().url, "https://two.example");
+        assert_eq!(model.tab(&active).unwrap().workspace, model.state.active_workspace);
+        let live: Vec<_> = model
+            .state
+            .tabs
+            .iter()
+            .filter(|tab| tab.sleep == SleepState::Live)
+            .map(|tab| tab.id.as_str())
+            .collect();
+        assert_eq!(live, vec![active.as_str()]);
+        assert_eq!(model.tab(&initial).unwrap().sleep, SleepState::Discarded);
     }
 }
