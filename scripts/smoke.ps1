@@ -11,12 +11,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) {
     $dist = Join-Path $root 'dist\Inertial'
-    if ((Test-Path -LiteralPath (Join-Path $dist 'inertial.exe')) -and (Test-Path -LiteralPath (Join-Path $dist 'inertial-cli.exe'))) {
+    if ((Test-Path -LiteralPath (Join-Path $dist 'inertial.exe')) -and (Test-Path -LiteralPath (Join-Path $dist 'bin\inertial.exe'))) {
         $Exe = Join-Path $dist 'inertial.exe'
     }
 }
-if (-not $Cli -and $Exe -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Exe) 'inertial-cli.exe'))) {
-    $Cli = Join-Path (Split-Path -Parent $Exe) 'inertial-cli.exe'
+if (-not $Cli -and $Exe -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Exe) 'bin\inertial.exe'))) {
+    $Cli = Join-Path (Split-Path -Parent $Exe) 'bin\inertial.exe'
 }
 if (-not $Exe -or -not $Cli) {
     Push-Location $root

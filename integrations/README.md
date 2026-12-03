@@ -4,7 +4,7 @@ Inertial includes ready-to-use instruction files for Claude Code and Codex so te
 
 ## Prerequisites
 
-1. `inertial` (`crates/inertial-cli`) is built and available on your `PATH`.
+1. `inertial` (`crates/inertial-cli`) is on your `PATH`: tick "Add the inertial agent CLI to PATH" in the installer (it lives in `%LOCALAPPDATA%\Programs\Inertial\bin`), or put `target\release` on `PATH` for dev builds.
 2. Inertial is running with agent control turned on (toggle in the sidebar menu or in settings). When agent control is off, the named pipe is closed.
 
 ## Claude Code

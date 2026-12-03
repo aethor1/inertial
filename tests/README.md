@@ -12,7 +12,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1
 | Param | Default | Meaning |
 |---|---|---|
 | `-Exe` | `dist\Inertial\inertial.exe` if it was packaged, otherwise the browser binary from `cargo metadata` (`target\release\inertial-browser.exe`, else `target\debug`) | browser exe |
-| `-Cli` | the CLI binary next to `-Exe` (`inertial.exe` in `target`, `inertial-cli.exe` in `dist`) | agent CLI |
+| `-Cli` | the CLI binary next to `-Exe` (`inertial.exe` in `target`, `bin\inertial.exe` in `dist`) | agent CLI |
 | `-ProfileDir` | a new `%TEMP%\inertial-smoke-xxxxxxxx` | throwaway data root |
 | `-ReadyTimeoutSec` | 30 | how long to wait for the `ready` line |
 | `-MaxColdStartMs` | 0 (report only) | adds a row that fails if the restore launch takes longer than this, wall clock to `ready` (SPEC target: 400) |

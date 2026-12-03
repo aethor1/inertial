@@ -62,7 +62,8 @@ try {
     if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
     New-Item -ItemType Directory -Path $dist | Out-Null
     Copy-Item -LiteralPath $binaries['inertial'] -Destination (Join-Path $dist 'inertial.exe')
-    Copy-Item -LiteralPath $binaries['inertial-cli'] -Destination (Join-Path $dist 'inertial-cli.exe')
+    New-Item -ItemType Directory -Path (Join-Path $dist 'bin') | Out-Null
+    Copy-Item -LiteralPath $binaries['inertial-cli'] -Destination (Join-Path $dist 'bin\inertial.exe')
     Get-ChildItem -LiteralPath $cefDir -File |
         Where-Object { $_.Extension -in '.dll', '.pak' -or $_.Name -in 'icudtl.dat', 'v8_context_snapshot.bin', 'vk_swiftshader_icd.json' } |
         Copy-Item -Destination $dist

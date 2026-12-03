@@ -45,7 +45,7 @@ Output is compact text by default. Pass `--json` for JSON output.
 | `inertial scroll dy [--tab ID]` | Scroll vertically by `dy`. |
 | `inertial goto URL [--tab ID]` | Navigate the tab to `URL`. |
 | `inertial eval JS [--tab ID]` | Evaluate JavaScript in the tab. |
-| `inertial wait-for SELECTOR [--tab ID]` | Wait until `SELECTOR` matches in the tab. |
+| `inertial wait-for SELECTOR [--tab ID] [--timeout-ms N]` | Wait until `SELECTOR` matches in the tab (default timeout `10000` ms). |
 | `inertial shot [--tab] [-o file.png]` | Capture a screenshot on demand only. |
-| `inertial cdp METHOD JSON` | Raw Chrome DevTools Protocol passthrough (`CefBrowserHost::SendDevToolsMessage`). |
+| `inertial cdp METHOD JSON [--tab ID]` | Raw Chrome DevTools Protocol passthrough (`CefBrowserHost::SendDevToolsMessage`). |
 | `inertial close [--tab ID \| --all-agent]` | Close the given tab or all agent-owned tabs. |

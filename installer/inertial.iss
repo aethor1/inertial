@@ -15,6 +15,7 @@ DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesAssociations=yes
+ChangesEnvironment=yes
 CloseApplications=yes
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -28,6 +29,7 @@ Source: "..\dist\Inertial\*"; DestDir: "{app}"; Flags: recursesubdirs createalls
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: "addtopath"; Description: "Add the inertial agent CLI to PATH"
 
 [Icons]
 Name: "{autoprograms}\Inertial"; Filename: "{app}\inertial.exe"
@@ -59,8 +61,44 @@ Root: HKCU; Subkey: "Software\Classes\InertialHTML\shell\open\command"; ValueTyp
 Root: HKCU; Subkey: "Software\Microsoft\DirectX\UserGpuPreferences"; ValueType: string; ValueName: "{app}\inertial.exe"; ValueData: "GpuPreference=1;"; Flags: uninsdeletevalue
 
 [Code]
+function PathHas(Dir: string): Boolean;
+var
+  Paths: string;
+begin
+  if not RegQueryStringValue(HKCU, 'Environment', 'Path', Paths) then Paths := '';
+  Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Paths) + ';') > 0;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Paths, Dir: string;
+begin
+  Dir := ExpandConstant('{app}\bin');
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') and not PathHas(Dir) then
+  begin
+    if not RegQueryStringValue(HKCU, 'Environment', 'Path', Paths) then Paths := '';
+    if (Paths <> '') and (Copy(Paths, Length(Paths), 1) <> ';') then Paths := Paths + ';';
+    RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Paths + Dir);
+  end;
+end;
+
+procedure RemoveFromPath(Dir: string);
+var
+  Paths: string;
+  P: Integer;
+begin
+  if not RegQueryStringValue(HKCU, 'Environment', 'Path', Paths) then exit;
+  Paths := ';' + Paths + ';';
+  P := Pos(';' + Uppercase(Dir) + ';', Uppercase(Paths));
+  if P = 0 then exit;
+  Delete(Paths, P, Length(Dir) + 1);
+  Paths := Copy(Paths, 2, Length(Paths) - 2);
+  RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Paths);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then RemoveFromPath(ExpandConstant('{app}\bin'));
   if (CurUninstallStep = usPostUninstall) and not UninstallSilent then
   begin
     if MsgBox('Also delete your Inertial browsing data, settings, and mods?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
