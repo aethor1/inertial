@@ -767,17 +767,13 @@ impl Core {
         owners
     }
     fn policy(&self) -> Option<Policy> {
-        let scale = match self.model.state.settings["sleepAggressiveness"].as_str() {
+        let aggressiveness = match self.model.state.settings["sleepAggressiveness"].as_str() {
             Some("off") => return None,
-            Some("relaxed") => 2.0,
-            Some("aggressive") => 0.5,
-            _ => 1.0,
+            Some("relaxed") => 0.3,
+            Some("aggressive") => 0.7,
+            _ => 0.5,
         };
-        let mut policy = Policy::default();
-        policy.throttle_after_secs *= scale;
-        policy.freeze_after_secs *= scale;
-        policy.discard_after_secs *= scale;
-        Some(policy)
+        Some(Policy { aggressiveness, ..Policy::default() })
     }
     fn sleep_tick(&mut self) {
         if self.closing {

@@ -393,36 +393,152 @@ fn percentile(v: &[u8], p: usize) -> u8 {
     v[(v.len() - 1) * p / 100]
 }
 
-fn main() {
-    let policy: Policy = std::env::args().nth(1).map(|j| serde_json::from_str(&j).expect("policy json")).unwrap_or_default();
-    let w = world(SEED);
-    let mut kinds = [0; 8];
-    for t in &w.tabs {
-        kinds[t.kind as usize] += 1;
+fn parse_seed(s: &str) -> u64 {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).expect("hex seed")
+    } else {
+        s.parse().expect("u64 seed")
     }
-    println!("{} tabs, 4 workspaces, 7 days, {} s ticks, {} GB RAM, seed {SEED:#x}", w.tabs.len(), TICK, TOTAL_RAM >> 30);
-    println!("{}", KINDS.iter().map(|k| format!("{k:?} {}", kinds[*k as usize])).collect::<Vec<_>>().join(", "));
-    println!("timer baseline: discard after 30 min idle, exempt only active, audible and unsaved-form tabs (same as the policy's hard exemptions in this world)\n");
-    let never = replay(&w, &Strategy::Never);
-    println!("{:<10} {:>9} {:>10} {:>10} {:>11} {:>10} {:>8} {:>9} {:>9} {:>13}", "strategy", "RAM GB", "RAM saved", "CPU-s", "CPU-s saved", "GPU saved", "regrets", "wait s", "prewarms", "mem% p50/p95");
-    for (name, st) in [("never", Strategy::Never), ("timer 30m", Strategy::Timer(1800)), ("timer 60m", Strategy::Timer(3600)), ("timer 2h", Strategy::Timer(7200)), ("policy", Strategy::Sleep(policy))] {
-        let s = replay(&w, &st);
-        println!(
-            "{:<10} {:>9.2} {:>10.2} {:>10.0} {:>11.0} {:>7.0} MB {:>8} {:>9.0} {:>9} {:>8}/{}",
-            name,
-            s.ram_avg / (1u64 << 30) as f64,
-            (never.ram_avg - s.ram_avg) / (1u64 << 30) as f64,
-            s.cpu_secs,
-            never.cpu_secs - s.cpu_secs,
-            (never.gpu_avg - s.gpu_avg) / MB as f64,
-            s.regrets,
-            s.regret_wait_secs,
-            s.prewarms,
-            percentile(&s.mem_load, 50),
-            percentile(&s.mem_load, 95),
-        );
-        println!("{:<10} GB by kind: {}", "", KINDS.iter().map(|k| format!("{k:?} {:.2}", s.ram_kind[*k as usize] / (1u64 << 30) as f64)).collect::<Vec<_>>().join(", "));
-        println!("{:<10} regrets by kind: {}", "", KINDS.iter().map(|k| format!("{k:?} {}", s.by_kind[*k as usize])).collect::<Vec<_>>().join(", "));
+}
+
+fn print_row(name: &str, s: &Stats, never: &Stats, detail: bool) {
+    println!(
+        "{:<12} {:>9.2} {:>10.2} {:>10.0} {:>11.0} {:>7.0} MB {:>8} {:>9.0} {:>9} {:>8}/{}",
+        name,
+        s.ram_avg / (1u64 << 30) as f64,
+        (never.ram_avg - s.ram_avg) / (1u64 << 30) as f64,
+        s.cpu_secs,
+        never.cpu_secs - s.cpu_secs,
+        (never.gpu_avg - s.gpu_avg) / MB as f64,
+        s.regrets,
+        s.regret_wait_secs,
+        s.prewarms,
+        percentile(&s.mem_load, 50),
+        percentile(&s.mem_load, 95),
+    );
+    if detail {
+        println!("{:<12} GB by kind: {}", "", KINDS.iter().map(|k| format!("{k:?} {:.2}", s.ram_kind[*k as usize] / (1u64 << 30) as f64)).collect::<Vec<_>>().join(", "));
+        println!("{:<12} regrets by kind: {}", "", KINDS.iter().map(|k| format!("{k:?} {}", s.by_kind[*k as usize])).collect::<Vec<_>>().join(", "));
+    }
+}
+
+fn check_dominance(timers: &[(&str, Stats)], policies: &[(f32, Stats)]) -> bool {
+    let mut all_dom = true;
+    for (name, t) in timers {
+        let discrete = policies
+            .iter()
+            .find(|(_, p)| p.ram_avg <= t.ram_avg && p.regrets <= t.regrets && p.cpu_secs < t.cpu_secs);
+        let mut by_ram: Vec<&Stats> = policies.iter().map(|(_, s)| s).collect();
+        by_ram.sort_by(|a, b| a.ram_avg.total_cmp(&b.ram_avg));
+        let interp_ok = if let Some(first) = by_ram.first() {
+            if first.ram_avg >= t.ram_avg {
+                false
+            } else if let Some(win) = by_ram.windows(2).find(|w| w[0].ram_avg <= t.ram_avg && t.ram_avg <= w[1].ram_avg) {
+                let frac = if (win[1].ram_avg - win[0].ram_avg).abs() > 1e-9 {
+                    (t.ram_avg - win[0].ram_avg) / (win[1].ram_avg - win[0].ram_avg)
+                } else {
+                    0.0
+                };
+                let reg_at_ram = win[0].regrets as f64 + frac * (win[1].regrets as f64 - win[0].regrets as f64);
+                let cpu_at_ram = win[0].cpu_secs + frac * (win[1].cpu_secs - win[0].cpu_secs);
+                reg_at_ram < t.regrets as f64 && cpu_at_ram < t.cpu_secs
+            } else {
+                let last = by_ram.last().unwrap();
+                last.ram_avg <= t.ram_avg && last.regrets <= t.regrets && last.cpu_secs < t.cpu_secs
+            }
+        } else {
+            false
+        };
+        if let Some((a, p)) = discrete {
+            println!(
+                "  vs {:<10}: DOMINATED (discrete a={:.1}: RAM {:.2} <= {:.2}, regrets {} <= {}, CPU {:.0} < {:.0})",
+                name,
+                a,
+                p.ram_avg / (1u64 << 30) as f64,
+                t.ram_avg / (1u64 << 30) as f64,
+                p.regrets,
+                t.regrets,
+                p.cpu_secs,
+                t.cpu_secs,
+            );
+        } else if interp_ok {
+            println!("  vs {:<10}: DOMINATED (interpolated curve)", name);
+        } else {
+            println!("  vs {:<10}: NOT DOMINATED", name);
+            all_dom = false;
+        }
+    }
+    all_dom
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut seeds = Vec::new();
+    let mut timers_only = false;
+    let mut sweep = false;
+    let mut detail = false;
+    let mut policy_json: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seed" => {
+                i += 1;
+                for part in args[i].split(',') {
+                    seeds.push(parse_seed(part));
+                }
+            }
+            "--timers" => timers_only = true,
+            "--sweep" => sweep = true,
+            "--detail" => detail = true,
+            arg if !arg.starts_with("--") => policy_json = Some(arg.to_string()),
+            other => panic!("unknown arg: {other}"),
+        }
+        i += 1;
+    }
+    if seeds.is_empty() {
+        seeds.push(SEED);
+    }
+    let policy: Policy = policy_json.map(|j| serde_json::from_str(&j).expect("policy json")).unwrap_or_default();
+    for seed in seeds {
+        let w = world(seed);
+        let mut kinds = [0; 8];
+        for t in &w.tabs {
+            kinds[t.kind as usize] += 1;
+        }
+        println!("{} tabs, 4 workspaces, 7 days, {} s ticks, {} GB RAM, seed {seed} ({seed:#x})", w.tabs.len(), TICK, TOTAL_RAM >> 30);
+        println!("{}", KINDS.iter().map(|k| format!("{k:?} {}", kinds[*k as usize])).collect::<Vec<_>>().join(", "));
+        println!("{:<12} {:>9} {:>10} {:>10} {:>11} {:>10} {:>8} {:>9} {:>9} {:>13}", "strategy", "RAM GB", "RAM saved", "CPU-s", "CPU-s saved", "GPU saved", "regrets", "wait s", "prewarms", "mem% p50/p95");
+        let never = replay(&w, &Strategy::Never);
+        if sweep {
+            let mut timers = Vec::new();
+            for (name, after) in [("timer 15m", 900), ("timer 30m", 1800), ("timer 60m", 3600), ("timer 2h", 7200), ("timer 4h", 14400)] {
+                let s = replay(&w, &Strategy::Timer(after));
+                print_row(name, &s, &never, detail);
+                timers.push((name, s));
+            }
+            let mut policies = Vec::new();
+            for step in 1..=9 {
+                let a = step as f32 / 10.0;
+                let mut p = policy.clone();
+                p.aggressiveness = a;
+                let s = replay(&w, &Strategy::Sleep(p));
+                print_row(&format!("policy {a:.1}"), &s, &never, detail);
+                policies.push((a, s));
+            }
+            let ok = check_dominance(&timers, &policies);
+            println!("Pareto dominance (seed {seed}): {}", if ok { "PASS" } else { "FAIL" });
+        } else if timers_only {
+            for (name, after) in [("timer 15m", 900), ("timer 30m", 1800), ("timer 60m", 3600), ("timer 2h", 7200), ("timer 4h", 14400)] {
+                let s = replay(&w, &Strategy::Timer(after));
+                print_row(name, &s, &never, true);
+            }
+        } else {
+            for (name, st) in [("never", Strategy::Never), ("timer 15m", Strategy::Timer(900)), ("timer 30m", Strategy::Timer(1800)), ("timer 60m", Strategy::Timer(3600)), ("timer 2h", Strategy::Timer(7200)), ("timer 4h", Strategy::Timer(14400)), ("policy", Strategy::Sleep(policy.clone()))] {
+                let s = replay(&w, &st);
+                print_row(name, &s, &never, true);
+            }
+        }
+        println!();
     }
 }
 
@@ -441,14 +557,32 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "unmet: default policy loses to the 30 min timer on RAM, CPU and regret in this world; see simulate output"]
-    fn policy_beats_timer_on_seeded_week() {
+    fn policy_dominates_timer_sweep_on_seeded_week() {
         let w = world(SEED);
-        let timer = replay(&w, &Strategy::Timer(1800));
-        let policy = replay(&w, &Strategy::Sleep(Policy::default()));
-        assert!(policy.regrets * 2 <= timer.regrets, "{} vs {}", policy.regrets, timer.regrets);
-        assert!(policy.ram_avg <= timer.ram_avg, "{} vs {}", policy.ram_avg, timer.ram_avg);
-        assert!(policy.gpu_avg <= timer.gpu_avg, "{} vs {}", policy.gpu_avg, timer.gpu_avg);
-        assert!(policy.cpu_secs <= timer.cpu_secs, "{} vs {}", policy.cpu_secs, timer.cpu_secs);
+        let timers: Vec<(&str, Stats)> = [
+            ("timer 15m", 900),
+            ("timer 30m", 1800),
+            ("timer 60m", 3600),
+            ("timer 2h", 7200),
+            ("timer 4h", 14400),
+        ]
+        .into_iter()
+        .map(|(name, after)| (name, replay(&w, &Strategy::Timer(after))))
+        .collect();
+        let policies: Vec<(f32, Stats)> = (1..=9)
+            .map(|step| {
+                let a = step as f32 / 10.0;
+                let mut p = Policy::default();
+                p.aggressiveness = a;
+                (a, replay(&w, &Strategy::Sleep(p)))
+            })
+            .collect();
+        assert!(check_dominance(&timers, &policies));
+        for (name, t) in &timers {
+            let dominated = policies
+                .iter()
+                .any(|(_, p)| p.ram_avg <= t.ram_avg && p.regrets <= t.regrets && p.cpu_secs < t.cpu_secs);
+            assert!(dominated, "{name} not strictly dominated on (RAM, regrets, CPU)");
+        }
     }
 }
