@@ -48,10 +48,14 @@ try {
     $output = Get-ChildItem -LiteralPath (Join-Path $profileDir 'build') -Recurse -File -Filter output |
         Where-Object { $_.FullName -like '*\cef-dll-sys*' } |
         Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-    if (-not $output) { throw "No cef-dll-sys build output found in $profileDir" }
-    $cefLine = Get-Content -LiteralPath $output.FullName | Where-Object { $_ -like 'cargo::metadata=CEF_DIR=*' } | Select-Object -Last 1
-    if (-not $cefLine) { throw "No CEF_DIR metadata in $($output.FullName)" }
-    $cefDir = $cefLine.Substring('cargo::metadata=CEF_DIR='.Length)
+    if ($output) {
+        $cefLine = Get-Content -LiteralPath $output.FullName | Where-Object { $_ -like 'cargo::metadata=CEF_DIR=*' } | Select-Object -Last 1
+        if (-not $cefLine) { throw "No CEF_DIR metadata in $($output.FullName)" }
+        $cefDir = $cefLine.Substring('cargo::metadata=CEF_DIR='.Length)
+    } elseif ($env:CEF_PATH) {
+        $cefDir = (Get-ChildItem -LiteralPath $env:CEF_PATH -Recurse -File -Filter libcef.dll | Select-Object -First 1).DirectoryName
+    }
+    if (-not $cefDir) { throw "No cef-dll-sys build output found in $profileDir and no libcef.dll under CEF_PATH" }
     foreach ($name in 'libcef.dll', 'icudtl.dat') {
         if (-not (Test-Path -LiteralPath (Join-Path $cefDir $name) -PathType Leaf)) { throw "Missing CEF runtime file $name in $cefDir" }
     }

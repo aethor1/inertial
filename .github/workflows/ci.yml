@@ -82,6 +82,10 @@ jobs:
           }
       - name: Release build
         run: cargo build --release -p inertial -p inertial-cli --locked
+      - name: List CEF dirs
+        run: |
+          Get-ChildItem target\release\build -Directory | Where-Object Name -like 'cef*' | ForEach-Object { $_.FullName; Get-ChildItem $_.FullName | Select-Object -ExpandProperty Name }
+          Get-ChildItem $env:CEF_PATH | Select-Object -First 40 -ExpandProperty Name
       - name: Package
         run: pwsh scripts/package.ps1 -SkipBuild
       - name: Smoke
