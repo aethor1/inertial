@@ -106,7 +106,11 @@ pub fn chrome_extension_forcelist() -> Vec<String> {
                     let slice = &data[..units.min(data.len())];
                     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
                     let text = String::from_utf16_lossy(&slice[..end]);
-                    if let Some(id) = text.split(';').next().map(str::trim).filter(|s| !s.is_empty())
+                    if let Some(id) = text
+                        .split(';')
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
                         ids.push(id.to_owned());
                     }

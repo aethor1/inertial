@@ -92,7 +92,10 @@ impl BrowserSideHandler for Bridge {
             }
         };
         let main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
-        let frame_id = frame.as_ref().map(|frame| CefString::from(&frame.identifier()).to_string()).unwrap_or_default();
+        let frame_id = frame
+            .as_ref()
+            .map(|frame| CefString::from(&frame.identifier()).to_string())
+            .unwrap_or_default();
         let url = frame
             .map(|f| CefString::from(&f.url()).to_string())
             .unwrap_or_default();
@@ -115,7 +118,9 @@ impl BrowserSideHandler for Bridge {
                 .iter()
                 .find(|(_, entry)| {
                     Some(entry.browser.identifier()) == identifier
-                        && !core.lifecycle.is_closing_browser(entry.browser.identifier())
+                        && !core
+                            .lifecycle
+                            .is_closing_browser(entry.browser.identifier())
                 })
                 .map(|(id, _)| id.clone());
             if !bridge_allowed(
@@ -143,10 +148,9 @@ impl BrowserSideHandler for Bridge {
                         } else {
                             core.page_signals.remove(&key);
                         }
-                        let on = core
-                            .page_signals
-                            .iter()
-                            .any(|(browser, _, cmd)| Some(*browser) == identifier && *cmd == signal);
+                        let on = core.page_signals.iter().any(|(browser, _, cmd)| {
+                            Some(*browser) == identifier && *cmd == signal
+                        });
                         core.command(&json!({"cmd":signal,"id":id,"on":on}))
                     }
                     None => Ok(json!({})),
@@ -164,7 +168,10 @@ impl BrowserSideHandler for Bridge {
 }
 
 fn bridge_allowed(cmd: &str, ui: bool, trusted: bool, main: bool, content: bool) -> bool {
-    if matches!(cmd, "internal.altclick" | "internal.audible" | "internal.form") {
+    if matches!(
+        cmd,
+        "internal.altclick" | "internal.audible" | "internal.form"
+    ) {
         return content;
     }
     if !main {
@@ -354,19 +361,19 @@ impl Lifecycle {
     fn begin_close(&mut self, id: &str) -> Option<i32> {
         self.cancel_creation(id);
         let identifier = self.active_ids.get(id).copied()?;
-        if self.closing.contains_key(&identifier) {
-            None
-        } else {
-            self.closing.insert(identifier, id.to_owned());
+        if let std::collections::hash_map::Entry::Vacant(e) = self.closing.entry(identifier) {
+            e.insert(id.to_owned());
             Some(identifier)
+        } else {
+            None
         }
     }
     fn mark_closing(&mut self, identifier: i32, owner: &str) -> bool {
-        if self.closing.contains_key(&identifier) {
-            false
-        } else {
-            self.closing.insert(identifier, owner.to_owned());
+        if let std::collections::hash_map::Entry::Vacant(e) = self.closing.entry(identifier) {
+            e.insert(owner.to_owned());
             true
+        } else {
+            false
         }
     }
     fn on_after_created(
@@ -584,8 +591,11 @@ impl Core {
         extensions::read_settings_unpacked(&self.data, &self.model.state.settings)
     }
     fn extensions_json(&self) -> Value {
-        serde_json::to_value(extensions::list_for_ui(&self.data, &self.settings_unpacked()))
-            .unwrap_or_else(|_| json!([]))
+        serde_json::to_value(extensions::list_for_ui(
+            &self.data,
+            &self.settings_unpacked(),
+        ))
+        .unwrap_or_else(|_| json!([]))
     }
     fn emit_extensions(&self) -> Value {
         let list = self.extensions_json();
@@ -679,19 +689,36 @@ impl Core {
     fn browser(&self, id: &str) -> Option<Browser> {
         self.content
             .get(id)
-            .filter(|entry| !self.lifecycle.is_closing_browser(entry.browser.identifier()))
+            .filter(|entry| {
+                !self
+                    .lifecycle
+                    .is_closing_browser(entry.browser.identifier())
+            })
             .map(|entry| entry.browser.clone())
     }
     fn current_browser(&self, id: &str, identifier: Option<i32>) -> bool {
         self.lifecycle.is_current_browser(id, identifier)
     }
     fn clear_frame_signals(&mut self, id: &str, identifier: i32, frame: Option<&str>) {
-        self.page_signals.retain(|(browser, source, _)| *browser != identifier || frame.is_some_and(|frame| source != frame));
-        let audible = self.page_signals.iter().any(|(browser, _, signal)| *browser == identifier && signal == "internal.audible");
-        let unsaved = self.page_signals.iter().any(|(browser, _, signal)| *browser == identifier && signal == "internal.form");
-        if let Some(tab) = self.model.tab_mut(id) { tab.audible = audible; }
-        if unsaved { self.model.unsaved.insert(id.into()); }
-        else { self.model.unsaved.remove(id); }
+        self.page_signals.retain(|(browser, source, _)| {
+            *browser != identifier || frame.is_some_and(|frame| source != frame)
+        });
+        let audible = self
+            .page_signals
+            .iter()
+            .any(|(browser, _, signal)| *browser == identifier && signal == "internal.audible");
+        let unsaved = self
+            .page_signals
+            .iter()
+            .any(|(browser, _, signal)| *browser == identifier && signal == "internal.form");
+        if let Some(tab) = self.model.tab_mut(id) {
+            tab.audible = audible;
+        }
+        if unsaved {
+            self.model.unsaved.insert(id.into());
+        } else {
+            self.model.unsaved.remove(id);
+        }
     }
     fn create_browser_at(&mut self, id: &str, url: &str) -> Result<(), String> {
         if self.closing {
@@ -835,7 +862,11 @@ impl Core {
             .unwrap_or_default();
         let boxes = split_rects(&self.rect, visible.len(), layout, &ratios);
         for (id, entry) in &self.content {
-            if id == "glance" || self.lifecycle.is_closing_browser(entry.browser.identifier()) {
+            if id == "glance"
+                || self
+                    .lifecycle
+                    .is_closing_browser(entry.browser.identifier())
+            {
                 continue;
             }
             let index = visible.iter().position(|v| v == id);
@@ -854,11 +885,11 @@ impl Core {
         }
         if self.model.state.glance.is_some() {
             self.ensure("glance")?;
-            if let Some(entry) = self
-                .content
-                .get("glance")
-                .filter(|entry| !self.lifecycle.is_closing_browser(entry.browser.identifier()))
-            {
+            if let Some(entry) = self.content.get("glance").filter(|entry| {
+                !self
+                    .lifecycle
+                    .is_closing_browser(entry.browser.identifier())
+            }) {
                 let inset = 36.min(self.rect.width / 8).min(self.rect.height / 8);
                 position(
                     entry,
@@ -892,11 +923,17 @@ impl Core {
         }
         let cmd = value["cmd"].as_str().unwrap_or("");
         if cmd == "extensions.loadUnpacked" && value.get("path").and_then(Value::as_str).is_none() {
-            let host = browser
-                .and_then(|b| b.host())
-                .or_else(|| self.ui.as_ref().and_then(|v| v.browser()).and_then(|b| b.host()));
+            let host = browser.and_then(|b| b.host()).or_else(|| {
+                self.ui
+                    .as_ref()
+                    .and_then(|v| v.browser())
+                    .and_then(|b| b.host())
+            });
             let Some(host) = host else {
-                callback.lock().unwrap().failure(400, "browser host not ready");
+                callback
+                    .lock()
+                    .unwrap()
+                    .failure(400, "browser host not ready");
                 return;
             };
             let mut picker = FolderPicker::new(Arc::new(Mutex::new(Some(callback))));
@@ -1317,7 +1354,10 @@ impl Core {
             Some("aggressive") => 0.7,
             _ => 0.5,
         };
-        Some(Policy { aggressiveness, ..Policy::default() })
+        Some(Policy {
+            aggressiveness,
+            ..Policy::default()
+        })
     }
     fn sleep_tick(&mut self) {
         if self.closing {
@@ -1610,7 +1650,10 @@ impl Core {
     }
     fn refresh_host_state(&mut self) {
         for (id, entry) in &self.content {
-            if self.lifecycle.is_closing_browser(entry.browser.identifier()) {
+            if self
+                .lifecycle
+                .is_closing_browser(entry.browser.identifier())
+            {
                 continue;
             }
             if let (Some(tab), Some(host)) = (self.model.tab_mut(id), entry.browser.host()) {
@@ -2083,8 +2126,10 @@ wrap_dev_tools_message_observer! {
     }
 }
 
+type PickerCallback = Arc<Mutex<Option<Arc<Mutex<dyn BrowserSideCallback>>>>>;
+
 wrap_run_file_dialog_callback! {
-    struct FolderPicker { callback: Arc<Mutex<Option<Arc<Mutex<dyn BrowserSideCallback>>>>> }
+    struct FolderPicker { callback: PickerCallback }
     impl RunFileDialogCallback {
         fn on_file_dialog_dismissed(&self, file_paths: Option<&mut CefStringList>) {
             let selected = file_paths
@@ -2697,7 +2742,8 @@ wrap_load_handler! {
         fn on_loading_state_change(&self, browser: Option<&mut Browser>, loading: i32, _back: i32, _forward: i32) {
             let id = self.id.clone();
             let identifier = browser.map(|browser| browser.identifier());
-            later(0, move |core| { if !core.current_browser(&id, identifier) { return; } if let Some(tab) = core.model.tab_mut(&id) { tab.loading = loading != 0; core.changed(); } });
+            later(0, move |core| { if !core.current_browser(&id, identifier) { return; }
+                if let Some(tab) = core.model.tab_mut(&id) { tab.loading = loading != 0; core.changed(); } });
         }
         fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition: TransitionType) {
             let main = frame.as_ref().is_some_and(|frame| frame.is_main() != 0);
@@ -3263,8 +3309,10 @@ mod tests {
 
     #[test]
     fn shutdown_predicate_waits_for_ui_pending_and_browsers() {
-        let mut lifecycle = Lifecycle::default();
-        lifecycle.ui_pending = true;
+        let mut lifecycle = Lifecycle {
+            ui_pending: true,
+            ..Default::default()
+        };
         assert!(!lifecycle.can_quit());
         assert_eq!(
             lifecycle.on_after_created("ui", 0, 1, true, false),
@@ -3349,7 +3397,9 @@ mod tests {
     fn agent_status_reports_windows_and_last_50_commands() {
         let mut core = Core::new(Model::default(), PathBuf::new());
         core.model.state.agent_enabled = true;
-        let agent_tab = core.model.new_tab("https://agent.example", crate::model::AGENTS, true);
+        let agent_tab = core
+            .model
+            .new_tab("https://agent.example", crate::model::AGENTS, true);
         core.model.tab_mut(&agent_tab).unwrap().title = "Agent Page".into();
         for i in 0..55u64 {
             let (tx, rx) = mpsc::channel();

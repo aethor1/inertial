@@ -612,7 +612,11 @@ impl Model {
                 if workspace == AGENTS || !self.state.workspaces.iter().any(|w| w.id == workspace) {
                     return Err("unknown workspace".into());
                 }
-                if request.get("url").and_then(Value::as_str).is_some_and(|u| !u.trim().is_empty()) {
+                if request
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !u.trim().is_empty())
+                {
                     nav_url(request, "url")?;
                 }
                 let id = self.new_tab(
@@ -1035,12 +1039,18 @@ mod tests {
         let mut model = Model::default();
         let tab = model.state.active_tab.clone().unwrap();
         for url in ["javascript:alert(1)", "  JavaScript:alert(1)"] {
-            assert!(model.command(&json!({"cmd":"nav.go","id":tab,"url":url})).is_err());
+            assert!(model
+                .command(&json!({"cmd":"nav.go","id":tab,"url":url}))
+                .is_err());
             assert!(model.command(&json!({"cmd":"tab.new","url":url})).is_err());
-            assert!(model.command(&json!({"cmd":"glance.open","url":url})).is_err());
+            assert!(model
+                .command(&json!({"cmd":"glance.open","url":url}))
+                .is_err());
         }
         assert_ne!(model.tab(&tab).unwrap().url, "javascript:alert(1)");
-        model.command(&json!({"cmd":"nav.go","id":tab,"url":"https://example.com"})).unwrap();
+        model
+            .command(&json!({"cmd":"nav.go","id":tab,"url":"https://example.com"}))
+            .unwrap();
         model.command(&json!({"cmd":"tab.new"})).unwrap();
     }
 
@@ -1215,12 +1225,8 @@ mod tests {
         model.activate(&discarded).unwrap();
         assert_eq!(model.tab(&discarded).unwrap().sleep, SleepState::Discarded);
 
-        model.tab_mut(&discarded).unwrap().url = crate::pages::sleeping_url(
-            "https://example.org/docs",
-            "Docs",
-            "",
-            &discarded,
-        );
+        model.tab_mut(&discarded).unwrap().url =
+            crate::pages::sleeping_url("https://example.org/docs", "Docs", "", &discarded);
         let err_tab = model.new_tab(
             &crate::pages::error_url("-106", "https://offline.example/", "t-err"),
             "home",
@@ -1228,8 +1234,14 @@ mod tests {
         );
         model.save(&dir).unwrap();
         let restored = Model::load(&dir);
-        assert_eq!(restored.tab(&discarded).unwrap().url, "https://example.org/docs");
-        assert_eq!(restored.tab(&err_tab).unwrap().url, "https://offline.example/");
+        assert_eq!(
+            restored.tab(&discarded).unwrap().url,
+            "https://example.org/docs"
+        );
+        assert_eq!(
+            restored.tab(&err_tab).unwrap().url,
+            "https://offline.example/"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1249,7 +1261,10 @@ mod tests {
         assert_eq!(model.state.tabs.len(), 3);
         let active = model.state.active_tab.clone().unwrap();
         assert_eq!(model.tab(&active).unwrap().url, "https://two.example");
-        assert_eq!(model.tab(&active).unwrap().workspace, model.state.active_workspace);
+        assert_eq!(
+            model.tab(&active).unwrap().workspace,
+            model.state.active_workspace
+        );
         let live: Vec<_> = model
             .state
             .tabs

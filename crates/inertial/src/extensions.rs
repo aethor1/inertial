@@ -157,7 +157,10 @@ pub fn collect_startup_paths(
         consider(label, &entry.path);
     }
     for path in settings_unpacked {
-        consider(format!("settings.unpackedExtensions({path})"), Path::new(path));
+        consider(
+            format!("settings.unpackedExtensions({path})"),
+            Path::new(path),
+        );
     }
     (paths, warnings)
 }
@@ -341,10 +344,7 @@ pub fn list_for_ui(data_dir: &Path, settings_unpacked: &[String]) -> Vec<Extensi
             continue;
         }
         let id = unpacked_id(dir);
-        let fallback = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&id);
+        let fallback = dir.file_name().and_then(|s| s.to_str()).unwrap_or(&id);
         let (name, version, icon) = manifest_metadata(dir, fallback);
         items.push(ExtensionInfo {
             id,
@@ -420,7 +420,10 @@ pub fn remove(data_dir: &Path, id: &str) -> Result<Option<(IndexEntry, bool)>, S
 
 pub fn add_unpacked(data_dir: &Path, dir: &Path) -> Result<IndexEntry, String> {
     if !dir.is_dir() {
-        return Err(format!("extension directory does not exist: {}", dir.display()));
+        return Err(format!(
+            "extension directory does not exist: {}",
+            dir.display()
+        ));
     }
     if !dir.join("manifest.json").is_file() {
         return Err(format!("missing manifest.json in {}", dir.display()));
@@ -464,8 +467,15 @@ pub fn import_default_chrome(
     data_dir: &Path,
     forcelist: &[String],
 ) -> Result<Vec<inertial_import::ImportedExtension>, String> {
-    inertial_import::run(chrome_user_data, "Default", data_dir, false, forcelist, None)
-        .map_err(|error| error.to_string())
+    inertial_import::run(
+        chrome_user_data,
+        "Default",
+        data_dir,
+        false,
+        forcelist,
+        None,
+    )
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -637,7 +647,10 @@ mod tests {
         )
         .unwrap();
         write_ext(
-            &default_profile.join("Extensions").join(personal_id).join("1.0_0"),
+            &default_profile
+                .join("Extensions")
+                .join(personal_id)
+                .join("1.0_0"),
             "Personal Ext",
             "1.0",
         );
@@ -655,7 +668,10 @@ mod tests {
         )
         .unwrap();
         write_ext(
-            &school_profile.join("Extensions").join(school_id).join("1.0_0"),
+            &school_profile
+                .join("Extensions")
+                .join(school_id)
+                .join("1.0_0"),
             "School Ext",
             "1.0",
         );

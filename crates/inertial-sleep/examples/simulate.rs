@@ -30,7 +30,8 @@ impl Rng {
         (-mean * (1.0 - self.unit()).ln()) as u64
     }
     fn lognormal(&mut self, median: f64, sigma: f64) -> u64 {
-        let z = (-2.0 * (1.0 - self.unit()).ln()).sqrt() * (std::f64::consts::TAU * self.unit()).cos();
+        let z =
+            (-2.0 * (1.0 - self.unit()).ln()).sqrt() * (std::f64::consts::TAU * self.unit()).cos();
         (median * (sigma * z).exp()) as u64
     }
     fn chance(&mut self, p: f64) -> bool {
@@ -57,7 +58,16 @@ enum Kind {
     Research,
 }
 
-const KINDS: [Kind; 8] = [Kind::Chat, Kind::Mail, Kind::Docs, Kind::Dash, Kind::Feed, Kind::Media, Kind::Form, Kind::Research];
+const KINDS: [Kind; 8] = [
+    Kind::Chat,
+    Kind::Mail,
+    Kind::Docs,
+    Kind::Dash,
+    Kind::Feed,
+    Kind::Media,
+    Kind::Form,
+    Kind::Research,
+];
 
 struct Tab {
     kind: Kind,
@@ -85,7 +95,13 @@ fn awake(t: u64) -> bool {
     (t % DAY) / HOUR >= 8
 }
 
-fn recurring(rng: &mut Rng, from: u64, until: u64, days: u8, gap: impl Fn(&mut Rng) -> u64) -> Vec<u64> {
+fn recurring(
+    rng: &mut Rng,
+    from: u64,
+    until: u64,
+    days: u8,
+    gap: impl Fn(&mut Rng) -> u64,
+) -> Vec<u64> {
     let mut out = Vec::new();
     let mut t = from;
     loop {
@@ -119,29 +135,130 @@ fn world(seed: u64) -> World {
     let mut tabs = Vec::new();
     let counts = [8, 3, 25, 5, 6, 6, 5, 92];
     let hosts: [&[&str]; 8] = [
-        &["app.slack.com", "discord.com", "web.whatsapp.com", "teams.microsoft.com", "www.messenger.com", "web.telegram.org", "chat.google.com", "app.element.io"],
+        &[
+            "app.slack.com",
+            "discord.com",
+            "web.whatsapp.com",
+            "teams.microsoft.com",
+            "www.messenger.com",
+            "web.telegram.org",
+            "chat.google.com",
+            "app.element.io",
+        ],
         &["mail.google.com", "outlook.live.com", "mail.proton.me"],
-        &["docs.google.com", "www.notion.so", "github.com", "www.figma.com", "www.overleaf.com", "canvas.instructure.com"],
-        &["grafana.example.net", "vercel.com", "dash.cloudflare.com", "console.aws.amazon.com", "app.datadoghq.com"],
-        &["x.com", "www.reddit.com", "news.ycombinator.com", "www.nytimes.com", "www.instagram.com", "www.linkedin.com"],
-        &["www.youtube.com", "open.spotify.com", "www.twitch.tv", "soundcloud.com", "music.youtube.com", "www.netflix.com"],
-        &["forms.office.com", "apply.commonapp.org", "myworkday.com", "form.typeform.com", "www.irs.gov"],
-        &["en.wikipedia.org", "stackoverflow.com", "arxiv.org", "medium.com", "developer.mozilla.org", "docs.rs", "chem.libretexts.org", "www.khanacademy.org", "www.sciencedirect.com", "pubmed.ncbi.nlm.nih.gov", "www.geeksforgeeks.org", "learn.microsoft.com"],
+        &[
+            "docs.google.com",
+            "www.notion.so",
+            "github.com",
+            "www.figma.com",
+            "www.overleaf.com",
+            "canvas.instructure.com",
+        ],
+        &[
+            "grafana.example.net",
+            "vercel.com",
+            "dash.cloudflare.com",
+            "console.aws.amazon.com",
+            "app.datadoghq.com",
+        ],
+        &[
+            "x.com",
+            "www.reddit.com",
+            "news.ycombinator.com",
+            "www.nytimes.com",
+            "www.instagram.com",
+            "www.linkedin.com",
+        ],
+        &[
+            "www.youtube.com",
+            "open.spotify.com",
+            "www.twitch.tv",
+            "soundcloud.com",
+            "music.youtube.com",
+            "www.netflix.com",
+        ],
+        &[
+            "forms.office.com",
+            "apply.commonapp.org",
+            "myworkday.com",
+            "form.typeform.com",
+            "www.irs.gov",
+        ],
+        &[
+            "en.wikipedia.org",
+            "stackoverflow.com",
+            "arxiv.org",
+            "medium.com",
+            "developer.mozilla.org",
+            "docs.rs",
+            "chem.libretexts.org",
+            "www.khanacademy.org",
+            "www.sciencedirect.com",
+            "pubmed.ncbi.nlm.nih.gov",
+            "www.geeksforgeeks.org",
+            "learn.microsoft.com",
+        ],
     ];
     for (k, kind) in KINDS.into_iter().enumerate() {
         for n in 0..counts[k] {
             let host = hosts[k][n % hosts[k].len()].to_string();
             let (ram, cpu, gpu, net, reload_cpu_secs, reload_wait_secs) = match kind {
-                Kind::Chat => (rng.range(250.0, 450.0), rng.range(0.8, 2.0), rng.range(40.0, 90.0), 2_000, 5.0, 3.0),
+                Kind::Chat => (
+                    rng.range(250.0, 450.0),
+                    rng.range(0.8, 2.0),
+                    rng.range(40.0, 90.0),
+                    2_000,
+                    5.0,
+                    3.0,
+                ),
                 Kind::Mail => (rng.range(200.0, 300.0), 0.5, 40.0, 500, 4.0, 2.5),
-                Kind::Docs => (rng.range(150.0, 350.0), rng.range(0.2, 0.6), rng.range(30.0, 80.0), 100, 3.0, 2.0),
-                Kind::Dash => (rng.range(250.0, 400.0), rng.range(3.0, 6.0), rng.range(60.0, 120.0), 20_000, 4.0, 3.5),
-                Kind::Feed => (rng.range(300.0, 550.0), rng.range(1.0, 3.0), rng.range(80.0, 150.0), 5_000, 3.5, 2.5),
-                Kind::Media => (rng.range(250.0, 450.0), 1.0, rng.range(100.0, 200.0), 0, 3.0, 2.0),
+                Kind::Docs => (
+                    rng.range(150.0, 350.0),
+                    rng.range(0.2, 0.6),
+                    rng.range(30.0, 80.0),
+                    100,
+                    3.0,
+                    2.0,
+                ),
+                Kind::Dash => (
+                    rng.range(250.0, 400.0),
+                    rng.range(3.0, 6.0),
+                    rng.range(60.0, 120.0),
+                    20_000,
+                    4.0,
+                    3.5,
+                ),
+                Kind::Feed => (
+                    rng.range(300.0, 550.0),
+                    rng.range(1.0, 3.0),
+                    rng.range(80.0, 150.0),
+                    5_000,
+                    3.5,
+                    2.5,
+                ),
+                Kind::Media => (
+                    rng.range(250.0, 450.0),
+                    1.0,
+                    rng.range(100.0, 200.0),
+                    0,
+                    3.0,
+                    2.0,
+                ),
                 Kind::Form => (rng.range(150.0, 250.0), 0.2, 30.0, 0, 2.0, 1.5),
                 Kind::Research => {
                     let ads = rng.chance(0.15);
-                    (rng.range(80.0, 220.0), if ads { rng.range(2.0, 4.0) } else { rng.range(0.1, 0.5) }, rng.range(20.0, 60.0), if ads { 3_000 } else { 0 }, 1.5, 1.2)
+                    (
+                        rng.range(80.0, 220.0),
+                        if ads {
+                            rng.range(2.0, 4.0)
+                        } else {
+                            rng.range(0.1, 0.5)
+                        },
+                        rng.range(20.0, 60.0),
+                        if ads { 3_000 } else { 0 },
+                        1.5,
+                        1.2,
+                    )
                 }
             };
             let workspace = match kind {
@@ -150,7 +267,13 @@ fn world(seed: u64) -> World {
                 Kind::Docs => 1 + (n % 2) as u8,
                 Kind::Feed | Kind::Media => 0,
                 Kind::Form => 2,
-                Kind::Research => if n % 4 == 0 { 2 } else { 3 },
+                Kind::Research => {
+                    if n % 4 == 0 {
+                        2
+                    } else {
+                        3
+                    }
+                }
             };
             let mut audible = Vec::new();
             let mut dirty = (0, 0);
@@ -165,7 +288,9 @@ fn world(seed: u64) -> World {
                     recurring(&mut rng, START, END, 0x7f, |r| r.exp(mean))
                 }
                 Kind::Docs => {
-                    let days = (0..7).filter(|_| rng.chance(0.55)).fold(0u8, |m, d| m | 1 << d);
+                    let days = (0..7)
+                        .filter(|_| rng.chance(0.55))
+                        .fold(0u8, |m, d| m | 1 << d);
                     recurring(&mut rng, START, END, days, |r| r.lognormal(3600.0, 0.5))
                 }
                 Kind::Dash => {
@@ -173,21 +298,31 @@ fn world(seed: u64) -> World {
                     recurring(&mut rng, START, END, 0x7f, |r| r.exp(mean))
                 }
                 Kind::Feed => {
-                    let hours = [rng.range(8.5, 10.0), rng.range(12.0, 14.0), rng.range(20.5, 23.0)];
+                    let hours = [
+                        rng.range(8.5, 10.0),
+                        rng.range(12.0, 14.0),
+                        rng.range(20.5, 23.0),
+                    ];
                     daily(&mut rng, &hours, 1200.0, 0.2)
                 }
                 Kind::Media => {
                     let hour = rng.range(10.0, 22.0);
                     let v = daily(&mut rng, &[hour], 2700.0, 0.3);
-                    audible = v.iter().map(|&t| (t, t + rng.range(40.0, 120.0) as u64 * 60)).collect();
+                    audible = v
+                        .iter()
+                        .map(|&t| (t, t + rng.range(40.0, 120.0) as u64 * 60))
+                        .collect();
                     v
                 }
                 Kind::Form => {
                     let first = START + rng.range(0.0, 2.0 * DAY as f64) as u64;
                     let first = rng.morning(first);
-                    let submit = first + rng.range(1.0, 3.0) as u64 * DAY + rng.exp(4.0 * HOUR as f64);
+                    let submit =
+                        first + rng.range(1.0, 3.0) as u64 * DAY + rng.exp(4.0 * HOUR as f64);
                     dirty = (first, submit);
-                    recurring(&mut rng, first, submit.min(END), 0x7f, |r| r.exp(8.0 * HOUR as f64))
+                    recurring(&mut rng, first, submit.min(END), 0x7f, |r| {
+                        r.exp(8.0 * HOUR as f64)
+                    })
                 }
                 Kind::Research => {
                     opened = START + rng.range(0.0, 7.0 * DAY as f64 - 4.0 * HOUR as f64) as u64;
@@ -225,7 +360,11 @@ fn world(seed: u64) -> World {
     for d in 0..7 {
         for _ in 0..2 {
             let start = MIDNIGHT + d * DAY + rng.range(9.0, 23.0) as u64 * HOUR + rng.exp(1800.0);
-            spikes.push((start, start + rng.range(20.0, 90.0) as u64 * 60, rng.range(3.0, 6.0) as u64 * 1024 * MB));
+            spikes.push((
+                start,
+                start + rng.range(20.0, 90.0) as u64 * 60,
+                rng.range(3.0, 6.0) as u64 * 1024 * MB,
+            ));
         }
     }
     World { tabs, spikes }
@@ -266,7 +405,12 @@ struct Stats {
 
 fn replay(w: &World, strategy: &Strategy) -> Stats {
     let n = w.tabs.len();
-    let mut events: Vec<(u64, usize)> = w.tabs.iter().enumerate().flat_map(|(i, t)| t.visits.iter().map(move |&v| (v, i))).collect();
+    let mut events: Vec<(u64, usize)> = w
+        .tabs
+        .iter()
+        .enumerate()
+        .flat_map(|(i, t)| t.visits.iter().map(move |&v| (v, i)))
+        .collect();
     events.sort_unstable();
     let mut state = vec![SleepState::Live; n];
     let mut last = vec![START; n];
@@ -300,10 +444,21 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
         let audible = |i: usize| w.tabs[i].audible.iter().any(|&(a, b)| a <= now && now < b);
         let dirty = |i: usize| w.tabs[i].dirty.0 <= now && now < w.tabs[i].dirty.1;
         let used = BASE_RAM
-            + w.spikes.iter().filter(|x| x.0 <= now && now < x.1).map(|x| x.2).sum::<u64>()
-            + open.iter().map(|&i| cost(&w.tabs[i], state[i]).1).sum::<u64>();
+            + w.spikes
+                .iter()
+                .filter(|x| x.0 <= now && now < x.1)
+                .map(|x| x.2)
+                .sum::<u64>()
+            + open
+                .iter()
+                .map(|&i| cost(&w.tabs[i], state[i]).1)
+                .sum::<u64>();
         let battery_now = on_battery(now);
-        battery = if battery_now { (battery - 20.0 * TICK as f64 / HOUR as f64).max(5.0) } else { (battery + 40.0 * TICK as f64 / HOUR as f64).min(100.0) };
+        battery = if battery_now {
+            (battery - 20.0 * TICK as f64 / HOUR as f64).max(5.0)
+        } else {
+            (battery + 40.0 * TICK as f64 / HOUR as f64).min(100.0)
+        };
         let system = System {
             on_battery: battery_now,
             battery_saver: battery_now && battery <= 20.0,
@@ -328,7 +483,8 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
                     .iter()
                     .map(|&i| {
                         let t = &w.tabs[i];
-                        let (cpu_pct, private_bytes, gpu_bytes, net_bytes_per_sec) = cost(t, state[i]);
+                        let (cpu_pct, private_bytes, gpu_bytes, net_bytes_per_sec) =
+                            cost(t, state[i]);
                         let v = &seen[i];
                         TabSignals {
                             id: i.to_string(),
@@ -346,7 +502,8 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
                             agent_owned: false,
                             idle_secs: if Some(i) == active { 0 } else { now - last[i] },
                             visits_7d: v.len() as u32,
-                            avg_return_gap_secs: (v.len() >= 2).then(|| (v[v.len() - 1] - v[0]) / (v.len() as u64 - 1)),
+                            avg_return_gap_secs: (v.len() >= 2)
+                                .then(|| (v[v.len() - 1] - v[0]) / (v.len() as u64 - 1)),
                             cpu_pct,
                             private_bytes,
                             gpu_bytes,
@@ -355,7 +512,11 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
                         }
                     })
                     .collect();
-                let snap = Snapshot { now_secs: now, system, tabs };
+                let snap = Snapshot {
+                    now_secs: now,
+                    system,
+                    tabs,
+                };
                 for a in policy.decide(&snap, &mut history) {
                     let (id, to) = match a {
                         Action::Throttle(id) => (id, SleepState::Throttled),
@@ -417,29 +578,49 @@ fn print_row(name: &str, s: &Stats, never: &Stats, detail: bool) {
         percentile(&s.mem_load, 95),
     );
     if detail {
-        println!("{:<12} GB by kind: {}", "", KINDS.iter().map(|k| format!("{k:?} {:.2}", s.ram_kind[*k as usize] / (1u64 << 30) as f64)).collect::<Vec<_>>().join(", "));
-        println!("{:<12} regrets by kind: {}", "", KINDS.iter().map(|k| format!("{k:?} {}", s.by_kind[*k as usize])).collect::<Vec<_>>().join(", "));
+        println!(
+            "{:<12} GB by kind: {}",
+            "",
+            KINDS
+                .iter()
+                .map(|k| format!("{k:?} {:.2}", s.ram_kind[*k as usize] / (1u64 << 30) as f64))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        println!(
+            "{:<12} regrets by kind: {}",
+            "",
+            KINDS
+                .iter()
+                .map(|k| format!("{k:?} {}", s.by_kind[*k as usize]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 }
 
 fn check_dominance(timers: &[(&str, Stats)], policies: &[(f32, Stats)]) -> bool {
     let mut all_dom = true;
     for (name, t) in timers {
-        let discrete = policies
-            .iter()
-            .find(|(_, p)| p.ram_avg <= t.ram_avg && p.regrets <= t.regrets && p.cpu_secs < t.cpu_secs);
+        let discrete = policies.iter().find(|(_, p)| {
+            p.ram_avg <= t.ram_avg && p.regrets <= t.regrets && p.cpu_secs < t.cpu_secs
+        });
         let mut by_ram: Vec<&Stats> = policies.iter().map(|(_, s)| s).collect();
         by_ram.sort_by(|a, b| a.ram_avg.total_cmp(&b.ram_avg));
         let interp_ok = if let Some(first) = by_ram.first() {
             if first.ram_avg >= t.ram_avg {
                 false
-            } else if let Some(win) = by_ram.windows(2).find(|w| w[0].ram_avg <= t.ram_avg && t.ram_avg <= w[1].ram_avg) {
+            } else if let Some(win) = by_ram
+                .windows(2)
+                .find(|w| w[0].ram_avg <= t.ram_avg && t.ram_avg <= w[1].ram_avg)
+            {
                 let frac = if (win[1].ram_avg - win[0].ram_avg).abs() > 1e-9 {
                     (t.ram_avg - win[0].ram_avg) / (win[1].ram_avg - win[0].ram_avg)
                 } else {
                     0.0
                 };
-                let reg_at_ram = win[0].regrets as f64 + frac * (win[1].regrets as f64 - win[0].regrets as f64);
+                let reg_at_ram =
+                    win[0].regrets as f64 + frac * (win[1].regrets as f64 - win[0].regrets as f64);
                 let cpu_at_ram = win[0].cpu_secs + frac * (win[1].cpu_secs - win[0].cpu_secs);
                 reg_at_ram < t.regrets as f64 && cpu_at_ram < t.cpu_secs
             } else {
@@ -498,20 +679,52 @@ fn main() {
     if seeds.is_empty() {
         seeds.push(SEED);
     }
-    let policy: Policy = policy_json.map(|j| serde_json::from_str(&j).expect("policy json")).unwrap_or_default();
+    let policy: Policy = policy_json
+        .map(|j| serde_json::from_str(&j).expect("policy json"))
+        .unwrap_or_default();
     for seed in seeds {
         let w = world(seed);
         let mut kinds = [0; 8];
         for t in &w.tabs {
             kinds[t.kind as usize] += 1;
         }
-        println!("{} tabs, 4 workspaces, 7 days, {} s ticks, {} GB RAM, seed {seed} ({seed:#x})", w.tabs.len(), TICK, TOTAL_RAM >> 30);
-        println!("{}", KINDS.iter().map(|k| format!("{k:?} {}", kinds[*k as usize])).collect::<Vec<_>>().join(", "));
-        println!("{:<12} {:>9} {:>10} {:>10} {:>11} {:>10} {:>8} {:>9} {:>9} {:>13}", "strategy", "RAM GB", "RAM saved", "CPU-s", "CPU-s saved", "GPU saved", "regrets", "wait s", "prewarms", "mem% p50/p95");
+        println!(
+            "{} tabs, 4 workspaces, 7 days, {} s ticks, {} GB RAM, seed {seed} ({seed:#x})",
+            w.tabs.len(),
+            TICK,
+            TOTAL_RAM >> 30
+        );
+        println!(
+            "{}",
+            KINDS
+                .iter()
+                .map(|k| format!("{k:?} {}", kinds[*k as usize]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        println!(
+            "{:<12} {:>9} {:>10} {:>10} {:>11} {:>10} {:>8} {:>9} {:>9} {:>13}",
+            "strategy",
+            "RAM GB",
+            "RAM saved",
+            "CPU-s",
+            "CPU-s saved",
+            "GPU saved",
+            "regrets",
+            "wait s",
+            "prewarms",
+            "mem% p50/p95"
+        );
         let never = replay(&w, &Strategy::Never);
         if sweep {
             let mut timers = Vec::new();
-            for (name, after) in [("timer 15m", 900), ("timer 30m", 1800), ("timer 60m", 3600), ("timer 2h", 7200), ("timer 4h", 14400)] {
+            for (name, after) in [
+                ("timer 15m", 900),
+                ("timer 30m", 1800),
+                ("timer 60m", 3600),
+                ("timer 2h", 7200),
+                ("timer 4h", 14400),
+            ] {
                 let s = replay(&w, &Strategy::Timer(after));
                 print_row(name, &s, &never, detail);
                 timers.push((name, s));
@@ -526,14 +739,31 @@ fn main() {
                 policies.push((a, s));
             }
             let ok = check_dominance(&timers, &policies);
-            println!("Pareto dominance (seed {seed}): {}", if ok { "PASS" } else { "FAIL" });
+            println!(
+                "Pareto dominance (seed {seed}): {}",
+                if ok { "PASS" } else { "FAIL" }
+            );
         } else if timers_only {
-            for (name, after) in [("timer 15m", 900), ("timer 30m", 1800), ("timer 60m", 3600), ("timer 2h", 7200), ("timer 4h", 14400)] {
+            for (name, after) in [
+                ("timer 15m", 900),
+                ("timer 30m", 1800),
+                ("timer 60m", 3600),
+                ("timer 2h", 7200),
+                ("timer 4h", 14400),
+            ] {
                 let s = replay(&w, &Strategy::Timer(after));
                 print_row(name, &s, &never, true);
             }
         } else {
-            for (name, st) in [("never", Strategy::Never), ("timer 15m", Strategy::Timer(900)), ("timer 30m", Strategy::Timer(1800)), ("timer 60m", Strategy::Timer(3600)), ("timer 2h", Strategy::Timer(7200)), ("timer 4h", Strategy::Timer(14400)), ("policy", Strategy::Sleep(policy.clone()))] {
+            for (name, st) in [
+                ("never", Strategy::Never),
+                ("timer 15m", Strategy::Timer(900)),
+                ("timer 30m", Strategy::Timer(1800)),
+                ("timer 60m", Strategy::Timer(3600)),
+                ("timer 2h", Strategy::Timer(7200)),
+                ("timer 4h", Strategy::Timer(14400)),
+                ("policy", Strategy::Sleep(policy.clone())),
+            ] {
                 let s = replay(&w, &st);
                 print_row(name, &s, &never, true);
             }
@@ -572,17 +802,27 @@ mod tests {
         let policies: Vec<(f32, Stats)> = (1..=9)
             .map(|step| {
                 let a = step as f32 / 10.0;
-                let mut p = Policy::default();
-                p.aggressiveness = a;
-                (a, replay(&w, &Strategy::Sleep(p)))
+                (
+                    a,
+                    replay(
+                        &w,
+                        &Strategy::Sleep(Policy {
+                            aggressiveness: a,
+                            ..Policy::default()
+                        }),
+                    ),
+                )
             })
             .collect();
         assert!(check_dominance(&timers, &policies));
         for (name, t) in &timers {
-            let dominated = policies
-                .iter()
-                .any(|(_, p)| p.ram_avg <= t.ram_avg && p.regrets <= t.regrets && p.cpu_secs < t.cpu_secs);
-            assert!(dominated, "{name} not strictly dominated on (RAM, regrets, CPU)");
+            let dominated = policies.iter().any(|(_, p)| {
+                p.ram_avg <= t.ram_avg && p.regrets <= t.regrets && p.cpu_secs < t.cpu_secs
+            });
+            assert!(
+                dominated,
+                "{name} not strictly dominated on (RAM, regrets, CPU)"
+            );
         }
     }
 }

@@ -163,12 +163,20 @@ mod tests {
     #[test]
     fn sleeping_and_error_urls_roundtrip_and_sanitize() {
         let orig = "https://example.com/search?q=a&b=1#top";
-        let sleeping = sleeping_url(orig, "Example & More", "https://example.com/fav.ico", "tab-1");
+        let sleeping = sleeping_url(
+            orig,
+            "Example & More",
+            "https://example.com/fav.ico",
+            "tab-1",
+        );
         assert!(is_sleeping_url(&sleeping));
         assert!(is_transient_url(&sleeping));
         assert!(!is_error_url(&sleeping));
         assert_eq!(query_param(&sleeping, "url").as_deref(), Some(orig));
-        assert_eq!(query_param(&sleeping, "title").as_deref(), Some("Example & More"));
+        assert_eq!(
+            query_param(&sleeping, "title").as_deref(),
+            Some("Example & More")
+        );
         assert_eq!(query_param(&sleeping, "id").as_deref(), Some("tab-1"));
         assert_eq!(sanitize_saved_url(&sleeping), orig);
 
@@ -182,7 +190,10 @@ mod tests {
 
         assert!(!is_transient_url("https://example.com"));
         assert!(!is_transient_url(NEWTAB_URL));
-        assert_eq!(sanitize_saved_url("https://example.com"), "https://example.com");
+        assert_eq!(
+            sanitize_saved_url("https://example.com"),
+            "https://example.com"
+        );
         assert_eq!(sanitize_saved_url("inertial://sleeping?id=t1"), NEWTAB_URL);
     }
 
@@ -190,7 +201,10 @@ mod tests {
     fn error_filter_skips_aborted_and_nested_error_pages() {
         assert!(!should_show_error(-3, "https://example.com"));
         assert!(!should_show_error(-106, ""));
-        assert!(!should_show_error(-106, &error_url("-106", "https://example.com", "t1")));
+        assert!(!should_show_error(
+            -106,
+            &error_url("-106", "https://example.com", "t1")
+        ));
         assert!(should_show_error(-106, "https://example.com"));
         assert!(should_show_error(-105, "https://bad.invalid"));
         assert!(should_show_error(-202, "https://expired.badssl.com"));

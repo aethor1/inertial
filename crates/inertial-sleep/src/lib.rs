@@ -124,7 +124,9 @@ const HOST_TTL_SECS: u64 = 30 * 86400;
 const ACTIVE_CLOCK_IDLE_LIMIT: u64 = 900;
 const DORMANT_MEAN_SECS: f32 = 57600.0;
 const RAYLEIGH_SCALE_INV: f32 = 0.8862269;
-const GITTINS_OFFSETS: [f32; 9] = [150.0, 300.0, 600.0, 1200.0, 2400.0, 4800.0, 9600.0, 19200.0, 38400.0];
+const GITTINS_OFFSETS: [f32; 9] = [
+    150.0, 300.0, 600.0, 1200.0, 2400.0, 4800.0, 9600.0, 19200.0, 38400.0,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GapSummary {
@@ -184,11 +186,19 @@ impl GapSummary {
         let long_slice = &buf[short_end..n];
         let mean_short = (short_slice.iter().sum::<f32>() / short_slice.len() as f32).max(30.0);
         let exp_blend = if short_slice.len() >= 6 {
-            let var = short_slice.iter().map(|&x| (x - mean_short) * (x - mean_short)).sum::<f32>() / short_slice.len() as f32;
+            let var = short_slice
+                .iter()
+                .map(|&x| (x - mean_short) * (x - mean_short))
+                .sum::<f32>()
+                / short_slice.len() as f32;
             let cv = var.sqrt() / mean_short;
             ((cv - 0.58) / 0.16).clamp(0.10, 1.0)
         } else if short_slice.len() >= 3 {
-            let var = short_slice.iter().map(|&x| (x - mean_short) * (x - mean_short)).sum::<f32>() / short_slice.len() as f32;
+            let var = short_slice
+                .iter()
+                .map(|&x| (x - mean_short) * (x - mean_short))
+                .sum::<f32>()
+                / short_slice.len() as f32;
             let cv = var.sqrt() / mean_short;
             if cv < 0.25 {
                 (cv / 0.35).clamp(0.10, 0.85)
@@ -232,13 +242,22 @@ impl GapSummary {
                 (-(u * u)).exp()
             } else {
                 let u = x * RAYLEIGH_SCALE_INV / self.mean_short;
-                self.exp_blend * (-x / self.mean_short).exp() + (1.0 - self.exp_blend) * (-(u * u)).exp()
+                self.exp_blend * (-x / self.mean_short).exp()
+                    + (1.0 - self.exp_blend) * (-(u * u)).exp()
             }
         } else {
             0.0
         };
-        let s_long = if self.w_long > 0.0 { (-x / self.mean_long).exp() } else { 0.0 };
-        let s_dorm = if self.p_dormant > 0.0 { (-x / DORMANT_MEAN_SECS).exp() } else { 0.0 };
+        let s_long = if self.w_long > 0.0 {
+            (-x / self.mean_long).exp()
+        } else {
+            0.0
+        };
+        let s_dorm = if self.p_dormant > 0.0 {
+            (-x / DORMANT_MEAN_SECS).exp()
+        } else {
+            0.0
+        };
         self.w_short * s_short + self.w_long * s_long + self.p_dormant * s_dorm + self.p_never
     }
 
@@ -307,13 +326,21 @@ impl TabStats {
             return s;
         }
         let m = self.gaps.len();
-        let pd = if m == 0 { 0.0 } else { (0.04 / (m as f32).sqrt()).clamp(0.01, 0.04) };
+        let pd = if m == 0 {
+            0.0
+        } else {
+            (0.04 / (m as f32).sqrt()).clamp(0.01, 0.04)
+        };
         GapSummary::from_gaps(&self.gaps, pd)
     }
 
     fn refresh_summary(&mut self) {
         let m = self.gaps.len();
-        let pd = if m == 0 { 0.0 } else { (0.04 / (m as f32).sqrt()).clamp(0.01, 0.04) };
+        let pd = if m == 0 {
+            0.0
+        } else {
+            (0.04 / (m as f32).sqrt()).clamp(0.01, 0.04)
+        };
         self.cached_summary = Some(GapSummary::from_gaps(&self.gaps, pd));
     }
 
@@ -364,8 +391,18 @@ impl History {
             self.global_hours[hour_of(now)] += 1;
             self.global_last_seen = now;
         }
-        if let Some(prev) = self.last_host.replace(host.to_string()).filter(|p| p != host) {
-            *self.hosts.entry(prev).or_default().next.entry(host.to_string()).or_default() += 1;
+        if let Some(prev) = self
+            .last_host
+            .replace(host.to_string())
+            .filter(|p| p != host)
+        {
+            *self
+                .hosts
+                .entry(prev)
+                .or_default()
+                .next
+                .entry(host.to_string())
+                .or_default() += 1;
         }
         let h = self.hosts.entry(host.to_string()).or_default();
         let first = h.last_seen == 0;
@@ -380,8 +417,12 @@ impl History {
         }
         h.last_seen = now;
         // shortcut: `next` maps keep counts for pruned hosts, prune them too if sleep-history.json grows noticeably
-        self.hosts.retain(|_, h| h.last_seen.saturating_add(HOST_TTL_SECS) > now);
-        self.tab_stats.retain(|_, ts| ts.last_active.saturating_add(HOST_TTL_SECS) > now || ts.first_seen.saturating_add(HOST_TTL_SECS) > now);
+        self.hosts
+            .retain(|_, h| h.last_seen.saturating_add(HOST_TTL_SECS) > now);
+        self.tab_stats.retain(|_, ts| {
+            ts.last_active.saturating_add(HOST_TTL_SECS) > now
+                || ts.first_seen.saturating_add(HOST_TTL_SECS) > now
+        });
     }
 
     pub fn record_tab_activation(&mut self, tab_id: &str, host: &str, now: u64) {
@@ -401,7 +442,9 @@ impl History {
             ts.hours[hour_of(now)] += 1;
         } else if now >= ts.last_active.saturating_add(MIN_GAP_SECS) {
             let gap = if active_clk > ts.last_active_clock {
-                (active_clk - ts.last_active_clock).min(now - ts.last_active).max(MIN_GAP_SECS)
+                (active_clk - ts.last_active_clock)
+                    .min(now - ts.last_active)
+                    .max(MIN_GAP_SECS)
             } else {
                 now - ts.last_active
             };
@@ -435,17 +478,33 @@ impl History {
     }
 
     fn gaps(&self, host: &str) -> &[u64] {
-        self.hosts.get(host).map(|h| h.gaps.as_slice()).unwrap_or(&[])
+        self.hosts
+            .get(host)
+            .map(|h| h.gaps.as_slice())
+            .unwrap_or(&[])
     }
 
     fn prewarm_share(&self, host: &str, after: Option<&str>, now: u64, min_hits: u32) -> f32 {
-        let Some(h) = self.hosts.get(host) else { return 0.0 };
-        let share = |n: u32, total: u32| if n >= min_hits && total > 0 { n as f32 / total as f32 } else { 0.0 };
+        let Some(h) = self.hosts.get(host) else {
+            return 0.0;
+        };
+        let share = |n: u32, total: u32| {
+            if n >= min_hits && total > 0 {
+                n as f32 / total as f32
+            } else {
+                0.0
+            }
+        };
         let by_hour = share(h.hours[hour_of(now)], h.hours.iter().sum());
         let by_prev = after
             .filter(|a| *a != host)
             .and_then(|a| self.hosts.get(a))
-            .map(|p| share(p.next.get(host).copied().unwrap_or(0), p.next.values().sum()))
+            .map(|p| {
+                share(
+                    p.next.get(host).copied().unwrap_or(0),
+                    p.next.values().sum(),
+                )
+            })
             .unwrap_or(0.0);
         by_hour.max(by_prev)
     }
@@ -457,31 +516,35 @@ impl History {
         } else {
             0
         };
-        let away_secs = min_inactive_idle.map(|m| raw_away.min(m)).unwrap_or(raw_away);
+        let away_secs = min_inactive_idle
+            .map(|m| raw_away.min(m))
+            .unwrap_or(raw_away);
         let away_factor = if away_secs > 1800 {
             let away = away_secs as f32;
             (1800.0 / away).powi(3).clamp(0.004, 1.0)
         } else {
             1.0
         };
-        let hour_factor = if self.global_first_seen > 0 && now >= self.global_first_seen + 86400 && total >= 50 {
-            let mut sorted = self.global_hours;
-            sorted.sort_unstable();
-            let top_sum: u32 = sorted[12..].iter().sum();
-            let avg_active = (top_sum as f32 / 12.0).max(1.0);
-            let h0 = hour_of(now);
-            let h1 = (h0 + 1) % 24;
-            let frac = (now % 3600) as f32 / 3600.0;
-            let weighted = (1.0 - frac) * self.global_hours[h0] as f32 + frac * self.global_hours[h1] as f32;
-            let ratio = weighted / avg_active;
-            if ratio < 0.05 {
-                0.004
+        let hour_factor =
+            if self.global_first_seen > 0 && now >= self.global_first_seen + 86400 && total >= 50 {
+                let mut sorted = self.global_hours;
+                sorted.sort_unstable();
+                let top_sum: u32 = sorted[12..].iter().sum();
+                let avg_active = (top_sum as f32 / 12.0).max(1.0);
+                let h0 = hour_of(now);
+                let h1 = (h0 + 1) % 24;
+                let frac = (now % 3600) as f32 / 3600.0;
+                let weighted = (1.0 - frac) * self.global_hours[h0] as f32
+                    + frac * self.global_hours[h1] as f32;
+                let ratio = weighted / avg_active;
+                if ratio < 0.05 {
+                    0.004
+                } else {
+                    (0.20 + 0.80 * ratio).clamp(0.20, 1.15)
+                }
             } else {
-                (0.20 + 0.80 * ratio).clamp(0.20, 1.15)
-            }
-        } else {
-            1.0
-        };
+                1.0
+            };
         away_factor.min(hour_factor)
     }
 
@@ -510,10 +573,17 @@ impl Policy {
         self.aggressiveness.clamp(0.0, 1.0)
     }
 
-    fn gap_summary_for(&self, t: &TabSignals, history: &History, host_tab_count: usize) -> (GapSummary, f32) {
+    fn gap_summary_for(
+        &self,
+        t: &TabSignals,
+        history: &History,
+        host_tab_count: usize,
+    ) -> (GapSummary, f32) {
         if let Some(ts) = history.tab_stats.get(&t.id) {
             if !ts.gaps.is_empty() {
-                let active_idle = if history.active_clock_secs >= ts.last_active_clock && history.active_clock_secs > 0 {
+                let active_idle = if history.active_clock_secs >= ts.last_active_clock
+                    && history.active_clock_secs > 0
+                {
                     (history.active_clock_secs - ts.last_active_clock).min(t.idle_secs) as f32
                 } else {
                     t.idle_secs as f32
@@ -539,8 +609,16 @@ impl Policy {
             return (s, t.idle_secs as f32);
         }
         if t.visits_7d >= 1 {
-            let p_ret = if t.visits_7d == 1 { 0.22 } else { (0.22 + 0.04 * (t.visits_7d - 1) as f32).min(0.6) };
-            let mean = if t.visits_7d == 1 { 14400.0 } else { self.default_return_gap_secs.max(60.0) };
+            let p_ret = if t.visits_7d == 1 {
+                0.22
+            } else {
+                (0.22 + 0.04 * (t.visits_7d - 1) as f32).min(0.6)
+            };
+            let mean = if t.visits_7d == 1 {
+                14400.0
+            } else {
+                self.default_return_gap_secs.max(60.0)
+            };
             let s = GapSummary {
                 w_short: p_ret,
                 mean_short: mean,
@@ -594,7 +672,8 @@ impl Policy {
             let base = 1.0 + 0.015 * sens * (aggr - start).max(0.0);
             base * (1.0 + 0.045 * sens * (m - aggr))
         } else {
-            let base = (1.0 + 0.015 * sens * (aggr - start).max(0.0)) * (1.0 + 0.045 * sens * (heavy - aggr).max(0.0));
+            let base = (1.0 + 0.015 * sens * (aggr - start).max(0.0))
+                * (1.0 + 0.045 * sens * (heavy - aggr).max(0.0));
             let emergency = 1.0 + (0.20 + 0.50 * a) * (m - heavy + 1.0);
             base * emergency
         }
@@ -620,16 +699,31 @@ impl Policy {
         bytes / (1u64 << 30) as f32
     }
 
-    fn keep_value_per_gb_hr(&self, t: &TabSignals, history: &History, host_tab_count: usize, tod: f32) -> f32 {
+    fn keep_value_per_gb_hr(
+        &self,
+        t: &TabSignals,
+        history: &History,
+        host_tab_count: usize,
+        tod: f32,
+    ) -> f32 {
         let (summary, idle) = self.gap_summary_for(t, history, host_tab_count);
         let rate_hr = summary.gittins_per_hr(idle);
         let ws = if t.workspace_active { 1.0 } else { 0.95 };
-        let visits_floor = if t.visits_7d > 0 && history.tab_stats.get(&t.id).is_none_or(|ts| ts.gaps.is_empty()) {
+        let visits_floor = if t.visits_7d > 0
+            && history
+                .tab_stats
+                .get(&t.id)
+                .is_none_or(|ts| ts.gaps.is_empty())
+        {
             1.0 + (t.visits_7d.min(50) as f32 / 50.0)
         } else {
             1.0
         };
-        let pin_mult = if t.pinned || t.essential { self.pinned_bonus.max(1.0) } else { 1.0 };
+        let pin_mult = if t.pinned || t.essential {
+            self.pinned_bonus.max(1.0)
+        } else {
+            1.0
+        };
         rate_hr * tod * ws * visits_floor * pin_mult / self.ram_cost_gb(t)
     }
 
@@ -643,8 +737,13 @@ impl Policy {
         } else {
             1.0
         };
-        let ws_mult = if t.workspace_active { 1.0 } else { self.inactive_workspace_factor };
-        let mem_mult = 1.0 + (sys.mem_load_pct as f32 - self.pressure_start_pct as f32).max(0.0) / 25.0;
+        let ws_mult = if t.workspace_active {
+            1.0
+        } else {
+            self.inactive_workspace_factor
+        };
+        let mem_mult =
+            1.0 + (sys.mem_load_pct as f32 - self.pressure_start_pct as f32).max(0.0) / 25.0;
         let aggr_mult = 0.5 + 1.5 * a;
         let pin_div = if t.pinned || t.essential { 2.0 } else { 1.0 };
         let speed = (1.0 + 1.5 * bg) * power_mult * ws_mult * mem_mult * aggr_mult / pin_div;
@@ -664,7 +763,9 @@ impl Policy {
         let now = snap.now_secs;
         if history.last_tick_secs > 0 && now > history.last_tick_secs {
             let dt = (now - history.last_tick_secs).min(3600);
-            if history.global_last_seen > 0 && now.saturating_sub(history.global_last_seen) <= ACTIVE_CLOCK_IDLE_LIMIT {
+            if history.global_last_seen > 0
+                && now.saturating_sub(history.global_last_seen) <= ACTIVE_CLOCK_IDLE_LIMIT
+            {
                 history.active_clock_secs += dt;
             }
         }
@@ -683,12 +784,19 @@ impl Policy {
                 ts.host = t.host.clone();
             }
             if ts.first_seen == 0 {
-                ts.first_seen = if t.visits_7d > 0 || t.is_active { last_act } else { now };
+                ts.first_seen = if t.visits_7d > 0 || t.is_active {
+                    last_act
+                } else {
+                    now
+                };
             }
             let new_visit = if ts.activations == 0 {
                 t.visits_7d > 0 || t.is_active
             } else {
-                t.visits_7d > ts.last_visits_7d || (t.is_active && !was_active && last_act >= ts.last_active.saturating_add(MIN_GAP_SECS))
+                t.visits_7d > ts.last_visits_7d
+                    || (t.is_active
+                        && !was_active
+                        && last_act >= ts.last_active.saturating_add(MIN_GAP_SECS))
             };
             if new_visit {
                 if ts.activations == 0 {
@@ -699,7 +807,9 @@ impl Policy {
                 } else if last_act >= ts.last_active.saturating_add(MIN_GAP_SECS) {
                     let wall_gap = last_act - ts.last_active;
                     let gap = if active_clk > ts.last_active_clock {
-                        (active_clk - ts.last_active_clock).min(wall_gap).max(MIN_GAP_SECS)
+                        (active_clk - ts.last_active_clock)
+                            .min(wall_gap)
+                            .max(MIN_GAP_SECS)
                     } else {
                         wall_gap
                     };
@@ -737,7 +847,12 @@ impl Policy {
 
         self.update_observations(snap, history);
 
-        let min_inactive_idle = snap.tabs.iter().filter(|t| !t.is_active).map(|t| t.idle_secs).min();
+        let min_inactive_idle = snap
+            .tabs
+            .iter()
+            .filter(|t| !t.is_active)
+            .map(|t| t.idle_secs)
+            .min();
         let tod = history.global_tod_factor(now, min_inactive_idle);
 
         let shadow_c = self.discard_shadow_price(sys);
@@ -747,17 +862,19 @@ impl Policy {
         } else {
             (240.0 * (1.0 - a) / mem_mult).clamp(15.0, 240.0) as u64
         };
-        let max_protect_secs = (2400.0 * (1.0 - a) * (1.0 - a)).max(self.min_state_secs as f32) as u64;
+        let max_protect_secs =
+            (2400.0 * (1.0 - a) * (1.0 - a)).max(self.min_state_secs as f32) as u64;
 
         let mut actions = Vec::new();
         let mut candidates: Vec<(f32, &TabSignals, SleepState)> = Vec::new();
 
         for t in &snap.tabs {
             let (since, protect_until) = {
-                let is_live_wake = history
-                    .tabs
-                    .get(&t.id)
-                    .is_some_and(|m| m.state == SleepState::Discarded && t.state == SleepState::Live && now >= m.since.saturating_add(self.min_state_secs));
+                let is_live_wake = history.tabs.get(&t.id).is_some_and(|m| {
+                    m.state == SleepState::Discarded
+                        && t.state == SleepState::Live
+                        && now >= m.since.saturating_add(self.min_state_secs)
+                });
                 let tab_gap = if is_live_wake {
                     history
                         .tab_return_gap(&t.id)
@@ -808,7 +925,10 @@ impl Policy {
             let wants_discard = if !protected && !pin_protected && t.idle_secs >= min_discard_idle {
                 let need_hcount = t.visits_7d == 0
                     && t.avg_return_gap_secs.is_none()
-                    && history.tab_stats.get(&t.id).is_none_or(|ts| ts.gaps.is_empty());
+                    && history
+                        .tab_stats
+                        .get(&t.id)
+                        .is_none_or(|ts| ts.gaps.is_empty());
                 let hcount = if need_hcount {
                     snap.tabs.iter().filter(|o| o.host == t.host).count()
                 } else {
@@ -868,13 +988,18 @@ impl Policy {
 
         let prewarm_cap = self.prewarm_max_mem_pct.min(75);
         if !sys.battery_saver && sys.mem_load_pct <= prewarm_cap {
-            let active_host = snap.tabs.iter().find(|t| t.is_active).map(|t| t.host.as_str());
+            let active_host = snap
+                .tabs
+                .iter()
+                .find(|t| t.is_active)
+                .map(|t| t.host.as_str());
             let cur_abs_hour = now / 3600;
             let cur_hour = hour_of(now);
             let next_hour = (cur_hour + 1) % 24;
             let min_in_hour = (now % 3600) / 60;
             let days = history.days_observed(now);
-            let user_present = history.global_last_seen > 0 && now.saturating_sub(history.global_last_seen) <= 300;
+            let user_present =
+                history.global_last_seen > 0 && now.saturating_sub(history.global_last_seen) <= 300;
             let prewarm_margin = if sys.on_battery { 2.2 } else { 1.6 };
 
             let mut prewarm_cands: Vec<(f32, &TabSignals)> = Vec::new();
@@ -882,8 +1007,12 @@ impl Policy {
                 if t.state != SleepState::Discarded {
                     continue;
                 }
-                let Some(m) = history.tabs.get(&t.id) else { continue };
-                if m.state != SleepState::Discarded || now < m.since.saturating_add(self.min_state_secs) {
+                let Some(m) = history.tabs.get(&t.id) else {
+                    continue;
+                };
+                if m.state != SleepState::Discarded
+                    || now < m.since.saturating_add(self.min_state_secs)
+                {
                     continue;
                 }
                 if m.last_prewarm_hour == Some(cur_abs_hour) {
@@ -896,9 +1025,13 @@ impl Policy {
                         if ts.gaps.len() >= 2 {
                             let s = ts.summary();
                             let p_soon = s.prob_within(0.0, 2400.0);
-                            let fresh_val = s.gittins_per_hr(0.0) * tod * 0.85 / self.ram_cost_gb(t);
+                            let fresh_val =
+                                s.gittins_per_hr(0.0) * tod * 0.85 / self.ram_cost_gb(t);
                             let p_req = if sys.on_battery { 0.78 } else { 0.65 };
-                            if s.w_long < 0.08 && p_soon >= p_req && fresh_val >= shadow_c * prewarm_margin {
+                            if s.w_long < 0.08
+                                && p_soon >= p_req
+                                && fresh_val >= shadow_c * prewarm_margin
+                            {
                                 score = score.max(fresh_val / shadow_c.max(1e-3));
                             }
                         }
@@ -910,7 +1043,11 @@ impl Policy {
                         let total_h: u32 = ts.hours.iter().sum();
                         if total_h >= 4 {
                             let hits_cur = ts.hours[cur_hour];
-                            let hits_next = if min_in_hour >= 45 { ts.hours[next_hour] } else { 0 };
+                            let hits_next = if min_in_hour >= 45 {
+                                ts.hours[next_hour]
+                            } else {
+                                0
+                            };
                             let hits = hits_cur.max(hits_next);
                             let share = hits as f32 / total_h as f32;
                             let prob = hits as f32 / days;
@@ -923,8 +1060,11 @@ impl Policy {
                 }
 
                 if a <= 0.70 && !sys.on_battery {
-                    let share = history.prewarm_share(&t.host, active_host, now, self.prewarm_min_hits);
-                    if share >= self.prewarm_min_share && snap.tabs.iter().filter(|o| o.host == t.host).count() <= 1 {
+                    let share =
+                        history.prewarm_share(&t.host, active_host, now, self.prewarm_min_hits);
+                    if share >= self.prewarm_min_share
+                        && snap.tabs.iter().filter(|o| o.host == t.host).count() <= 1
+                    {
                         score = score.max(share);
                     }
                 }
@@ -981,13 +1121,24 @@ mod tests {
     }
 
     fn sys(mem: u8) -> System {
-        System { on_battery: false, battery_saver: false, battery_pct: None, mem_load_pct: mem, avail_phys_bytes: 4 << 30, total_phys_bytes: 16 << 30 }
+        System {
+            on_battery: false,
+            battery_saver: false,
+            battery_pct: None,
+            mem_load_pct: mem,
+            avail_phys_bytes: 4 << 30,
+            total_phys_bytes: 16 << 30,
+        }
     }
 
     fn snap(now: u64, system: System, mut tabs: Vec<TabSignals>) -> Snapshot {
         tabs.push(tab("filler1", 0));
         tabs.push(tab("filler2", 0));
-        Snapshot { now_secs: now, system, tabs }
+        Snapshot {
+            now_secs: now,
+            system,
+            tabs,
+        }
     }
 
     fn run(s: &Snapshot) -> Vec<Action> {
@@ -1052,7 +1203,13 @@ mod tests {
         loved.visits_7d = 50;
         loved.avg_return_gap_secs = Some(600);
         let s = snap(100_000, sys(40), vec![loved, costly]);
-        assert_eq!(run(&s), vec![Action::Discard("costly".into()), Action::Freeze("loved".into())]);
+        assert_eq!(
+            run(&s),
+            vec![
+                Action::Discard("costly".into()),
+                Action::Freeze("loved".into())
+            ]
+        );
         let p = Policy::default();
         let h = History::default();
         assert!(p.revisit_probability(&s.tabs[0], &h) > p.revisit_probability(&s.tabs[1], &h));
@@ -1094,7 +1251,10 @@ mod tests {
 
     #[test]
     fn pinned_and_essential_get_bonus_but_discard_under_heavy_pressure() {
-        for pin in [|t: &mut TabSignals| t.pinned = true, |t: &mut TabSignals| t.essential = true] {
+        for pin in [
+            |t: &mut TabSignals| t.pinned = true,
+            |t: &mut TabSignals| t.essential = true,
+        ] {
             let mut t = tab("x", 100);
             t.avg_return_gap_secs = Some(300);
             pin(&mut t);
@@ -1116,13 +1276,25 @@ mod tests {
         let mut t = tab("x", 50_000);
         t.private_bytes = 400_000_000;
         t.state = SleepState::Discarded;
-        assert!(p.decide(&snap(100_000, sys(40), vec![t.clone()]), &mut h).is_empty());
+        assert!(p
+            .decide(&snap(100_000, sys(40), vec![t.clone()]), &mut h)
+            .is_empty());
         t.state = SleepState::Live;
-        assert!(p.decide(&snap(100_100, sys(40), vec![t.clone()]), &mut h).is_empty());
-        assert_eq!(p.decide(&snap(100_200, sys(40), vec![t.clone()]), &mut h), vec![Action::Freeze("x".into())]);
+        assert!(p
+            .decide(&snap(100_100, sys(40), vec![t.clone()]), &mut h)
+            .is_empty());
+        assert_eq!(
+            p.decide(&snap(100_200, sys(40), vec![t.clone()]), &mut h),
+            vec![Action::Freeze("x".into())]
+        );
         t.state = SleepState::Frozen;
-        assert!(p.decide(&snap(100_500, sys(40), vec![t.clone()]), &mut h).is_empty());
-        assert_eq!(p.decide(&snap(102_000, sys(40), vec![t]), &mut h), vec![Action::Discard("x".into())]);
+        assert!(p
+            .decide(&snap(100_500, sys(40), vec![t.clone()]), &mut h)
+            .is_empty());
+        assert_eq!(
+            p.decide(&snap(102_000, sys(40), vec![t]), &mut h),
+            vec![Action::Discard("x".into())]
+        );
     }
 
     #[test]
@@ -1134,13 +1306,23 @@ mod tests {
         }
         let mut t = tab("x", 150);
         t.avg_return_gap_secs = Some(300);
-        assert_eq!(p.decide(&snap(100_000, sys(40), vec![t.clone()]), &mut h), vec![Action::Throttle("x".into())]);
-        assert!(p.decide(&snap(100_015, sys(40), vec![t.clone()]), &mut h).is_empty());
+        assert_eq!(
+            p.decide(&snap(100_000, sys(40), vec![t.clone()]), &mut h),
+            vec![Action::Throttle("x".into())]
+        );
+        assert!(p
+            .decide(&snap(100_015, sys(40), vec![t.clone()]), &mut h)
+            .is_empty());
         t.state = SleepState::Throttled;
-        assert!(p.decide(&snap(100_030, sys(40), vec![t.clone()]), &mut h).is_empty());
+        assert!(p
+            .decide(&snap(100_030, sys(40), vec![t.clone()]), &mut h)
+            .is_empty());
         t.idle_secs = 50_000;
         t.avg_return_gap_secs = None;
-        assert_eq!(p.decide(&snap(100_100, sys(40), vec![t]), &mut h), vec![Action::Discard("x".into())]);
+        assert_eq!(
+            p.decide(&snap(100_100, sys(40), vec![t]), &mut h),
+            vec![Action::Discard("x".into())]
+        );
     }
 
     #[test]
@@ -1153,10 +1335,18 @@ mod tests {
         t.state = SleepState::Discarded;
         p.decide(&snap(100_000, sys(40), vec![t.clone()]), &mut h);
         t.state = SleepState::Live;
-        assert!(p.decide(&snap(100_100, sys(40), vec![t.clone()]), &mut h).is_empty());
-        assert_eq!(p.decide(&snap(100_200, sys(40), vec![t.clone()]), &mut h), vec![Action::Freeze("x".into())]);
+        assert!(p
+            .decide(&snap(100_100, sys(40), vec![t.clone()]), &mut h)
+            .is_empty());
+        assert_eq!(
+            p.decide(&snap(100_200, sys(40), vec![t.clone()]), &mut h),
+            vec![Action::Freeze("x".into())]
+        );
         t.state = SleepState::Frozen;
-        assert_eq!(p.decide(&snap(100_300, sys(95), vec![t]), &mut h), vec![Action::Discard("x".into())]);
+        assert_eq!(
+            p.decide(&snap(100_300, sys(95), vec![t]), &mut h),
+            vec![Action::Discard("x".into())]
+        );
     }
 
     #[test]
@@ -1165,12 +1355,20 @@ mod tests {
         let mut h = History::default();
         let mut t = tab("x", 150);
         t.avg_return_gap_secs = Some(300);
-        assert_eq!(p.decide(&snap(1000, sys(40), vec![t.clone()]), &mut h), vec![Action::Throttle("x".into())]);
+        assert_eq!(
+            p.decide(&snap(1000, sys(40), vec![t.clone()]), &mut h),
+            vec![Action::Throttle("x".into())]
+        );
         t.state = SleepState::Throttled;
         t.idle_secs = 10_000;
         t.avg_return_gap_secs = None;
-        assert!(p.decide(&snap(1059, sys(40), vec![t.clone()]), &mut h).is_empty());
-        assert_eq!(p.decide(&snap(1060, sys(40), vec![t]), &mut h), vec![Action::Discard("x".into())]);
+        assert!(p
+            .decide(&snap(1059, sys(40), vec![t.clone()]), &mut h)
+            .is_empty());
+        assert_eq!(
+            p.decide(&snap(1060, sys(40), vec![t]), &mut h),
+            vec![Action::Discard("x".into())]
+        );
     }
 
     fn prewarm_history() -> History {
@@ -1193,12 +1391,19 @@ mod tests {
     #[test]
     fn prewarm_respects_battery_saver_and_mem_cap() {
         let p = Policy::default();
-        assert_eq!(p.decide(&prewarm_snap(sys(70)), &mut prewarm_history()), vec![Action::Wake("news".into())]);
+        assert_eq!(
+            p.decide(&prewarm_snap(sys(70)), &mut prewarm_history()),
+            vec![Action::Wake("news".into())]
+        );
         let mut saver = sys(50);
         saver.on_battery = true;
         saver.battery_saver = true;
-        assert!(p.decide(&prewarm_snap(saver), &mut prewarm_history()).is_empty());
-        assert!(p.decide(&prewarm_snap(sys(76)), &mut prewarm_history()).is_empty());
+        assert!(p
+            .decide(&prewarm_snap(saver), &mut prewarm_history())
+            .is_empty());
+        assert!(p
+            .decide(&prewarm_snap(sys(76)), &mut prewarm_history())
+            .is_empty());
     }
 
     #[test]
@@ -1219,7 +1424,11 @@ mod tests {
     #[test]
     fn discard_budget_is_a_third_unless_critical() {
         let tabs: Vec<_> = (0..9).map(|i| tab(&format!("t{i}"), 100_000)).collect();
-        let s = |mem| Snapshot { now_secs: 200_000, system: sys(mem), tabs: tabs.clone() };
+        let s = |mem| Snapshot {
+            now_secs: 200_000,
+            system: sys(mem),
+            tabs: tabs.clone(),
+        };
         let count = |a: &[Action]| a.iter().filter(|a| matches!(a, Action::Discard(_))).count();
         let normal = run(&s(50));
         assert_eq!(count(&normal), 3);
@@ -1257,8 +1466,10 @@ mod tests {
     #[test]
     fn corrupt_history_values_do_not_overflow() {
         let max = u64::MAX;
-        let mut h: History =
-            serde_json::from_str(&format!(r#"{{"hosts":{{"x.com":{{"last_seen":{max},"gaps":[{max},{max},{max}]}}}}}}"#)).unwrap();
+        let mut h: History = serde_json::from_str(&format!(
+            r#"{{"hosts":{{"x.com":{{"last_seen":{max},"gaps":[{max},{max},{max}]}}}}}}"#
+        ))
+        .unwrap();
         h.record_activation("x.com", 1000);
         h.record_tab_activation("x", "x.com", 1000);
         let mut t = tab("x", 50_000);
@@ -1274,7 +1485,17 @@ mod tests {
     #[test]
     fn serde_round_trip_and_partial_policy() {
         let mut h = prewarm_history();
-        h.tabs.insert("t".into(), TabMemo { state: SleepState::Frozen, since: 1, protect_until: 2, was_active: false, last_prewarm_hour: None, last_seen_tick: 0 });
+        h.tabs.insert(
+            "t".into(),
+            TabMemo {
+                state: SleepState::Frozen,
+                since: 1,
+                protect_until: 2,
+                was_active: false,
+                last_prewarm_hour: None,
+                last_seen_tick: 0,
+            },
+        );
         let back: History = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
         assert_eq!(back.hosts, h.hosts);
         assert!(back.tabs.is_empty());
@@ -1282,7 +1503,10 @@ mod tests {
         assert_eq!(p.pinned_bonus, 3.0);
         assert_eq!(p.aggressiveness, 0.5);
         assert_eq!(p.discard_after_secs, Policy::default().discard_after_secs);
-        assert_eq!(serde_json::to_string(&SleepState::Throttled).unwrap(), "\"throttled\"");
+        assert_eq!(
+            serde_json::to_string(&SleepState::Throttled).unwrap(),
+            "\"throttled\""
+        );
     }
 
     #[test]
@@ -1307,8 +1531,10 @@ mod tests {
         let s = sys(50);
         let mut prev = 0.0;
         for step in 1..=9 {
-            let mut p = Policy::default();
-            p.aggressiveness = step as f32 / 10.0;
+            let p = Policy {
+                aggressiveness: step as f32 / 10.0,
+                ..Policy::default()
+            };
             let c = p.discard_shadow_price(&s);
             assert!(c > prev);
             prev = c;
@@ -1329,7 +1555,10 @@ mod tests {
         let night_t = 3 * 86_400 + 3 * 3600;
         let awake_tod = h.global_tod_factor(day_t, Some(60));
         let sleep_tod = h.global_tod_factor(night_t, Some(60));
-        assert!(awake_tod > 0.5 && sleep_tod < 0.05, "awake={awake_tod} sleep={sleep_tod}");
+        assert!(
+            awake_tod > 0.5 && sleep_tod < 0.05,
+            "awake={awake_tod} sleep={sleep_tod}"
+        );
     }
 
     #[test]

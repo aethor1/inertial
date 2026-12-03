@@ -427,11 +427,11 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, String> {
         .bytes()
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
-    if input.len() % 4 != 0 {
+    if !input.len().is_multiple_of(4) {
         return Err("Invalid screenshot base64".into());
     }
     let mut result = Vec::with_capacity(input.len() / 4 * 3);
-    for (index, block) in input.chunks_exact(4).enumerate() {
+    for (index, block) in input.as_chunks::<4>().0.iter().enumerate() {
         let mut word = 0u32;
         let padding = block.iter().rev().take_while(|&&byte| byte == b'=').count();
         if padding > 2 || (padding > 0 && index + 1 != input.len() / 4) {

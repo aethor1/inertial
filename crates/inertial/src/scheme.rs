@@ -228,10 +228,19 @@ mod tests {
     fn builtin_pages_and_relative_assets_resolve() {
         for (short, direct) in [
             ("inertial://newtab", "inertial://ui/pages/newtab.html"),
-            ("inertial://extensions", "inertial://ui/pages/extensions.html"),
+            (
+                "inertial://extensions",
+                "inertial://ui/pages/extensions.html",
+            ),
             ("inertial://agents", "inertial://ui/pages/agents.html"),
-            ("inertial://sleeping?id=t1", "inertial://ui/pages/sleeping.html?id=t1"),
-            ("inertial://error?code=-106", "inertial://ui/pages/error.html?code=-106"),
+            (
+                "inertial://sleeping?id=t1",
+                "inertial://ui/pages/sleeping.html?id=t1",
+            ),
+            (
+                "inertial://error?code=-106",
+                "inertial://ui/pages/error.html?code=-106",
+            ),
         ] {
             let a = super::resource(short);
             let b = super::resource(direct);
@@ -251,7 +260,9 @@ mod tests {
             super::resource("inertial://ui/pages/extensions.js")
         );
         assert!(super::is_trusted_url("inertial://newtab"));
-        assert!(super::is_trusted_url("inertial://ui/pages/error.html?code=-106"));
+        assert!(super::is_trusted_url(
+            "inertial://ui/pages/error.html?code=-106"
+        ));
         assert!(super::is_trusted_url("inertial://extensions"));
         assert!(super::is_trusted_url("inertial://agents"));
         assert!(super::is_trusted_url("inertial://sleeping?id=t1"));

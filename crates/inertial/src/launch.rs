@@ -15,9 +15,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA,
-        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     },
     Security::{
         Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
@@ -453,12 +452,7 @@ fn serve(
 impl Drop for LaunchServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(done) = self
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(done) = self.active.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = done.send(());
         }
         if let Some(thread) = self.thread.take() {
@@ -532,7 +526,10 @@ mod tests {
                 "file://server/share/page.html",
                 "file://server/share/page.html",
             ),
-            ("  https://trimmed.example/ok  ", "https://trimmed.example/ok"),
+            (
+                "  https://trimmed.example/ok  ",
+                "https://trimmed.example/ok",
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(
