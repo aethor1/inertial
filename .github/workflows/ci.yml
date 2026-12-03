@@ -103,13 +103,14 @@ jobs:
             "restore${run}_ms=$restore" >> $env:GITHUB_OUTPUT
             Get-ChildItem $dir -File | Where-Object { $_.Extension -in '.log', '.txt' } | ForEach-Object { Copy-Item $_.FullName "smoke-out/run$run-$($_.Name)" }
             $boot = Get-ChildItem smoke-out -Filter "run$run-*.log" | Get-Content | Select-String '^(boot|ready)'
-            $summary += @("### Run $run: fresh profile **$fresh ms**, restore **$restore ms**", '', '```', $text.Trim(), '', ($boot -join "`n"), '```', '')
+            $summary += @("### Run ${run}: fresh profile **$fresh ms**, restore **$restore ms**", '', '```', $text.Trim(), '', ($boot -join "`n"), '```', '')
           }
           $summary -join "`n" >> $env:GITHUB_STEP_SUMMARY
           exit $code
       - name: Window controls
         if: always() && steps.smoke.outcome != 'skipped'
         run: |
+          New-Item -ItemType Directory -Force smoke-out | Out-Null
           pwsh -File scripts/window.ps1 2>&1 | Tee-Object -FilePath smoke-out/window.txt
           $code = $LASTEXITCODE
           @('## Window controls', '', '```', (Get-Content -Raw smoke-out/window.txt).Trim(), '```') -join "`n" >> $env:GITHUB_STEP_SUMMARY
