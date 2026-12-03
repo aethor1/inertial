@@ -2,3 +2,5 @@
 /dist
 /cef
 *.log
+/handoff/logs
+/handoff/ledger.jsonl
