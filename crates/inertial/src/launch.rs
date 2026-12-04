@@ -409,6 +409,7 @@ fn serve(
 ) {
     let mut input = Vec::new();
     let mut buffer = [0u8; 4096];
+    let guard = crate::agent::read_guard(Duration::from_secs(5));
     let line = loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -432,6 +433,7 @@ fn serve(
             if end > MAX_PAYLOAD_BYTES {
                 return;
             }
+            let _ = guard.send(());
             break input.drain(..end).collect::<Vec<_>>();
         }
         if input.len() > MAX_PAYLOAD_BYTES {

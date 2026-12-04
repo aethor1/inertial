@@ -188,6 +188,28 @@ pub fn start(
     })
 }
 
+pub fn read_guard(timeout: Duration) -> Sender<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_TERMINATE};
+    let (tx, rx) = mpsc::channel::<()>();
+    let handle = unsafe { OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId()) } as usize;
+    if handle != 0 {
+        let _ = thread::Builder::new()
+            .name("inertial-pipe-guard".into())
+            .spawn(move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(timeout) {
+                    unsafe {
+                        CancelSynchronousIo(handle as HANDLE);
+                    }
+                }
+                unsafe {
+                    CloseHandle(handle as HANDLE);
+                }
+            });
+    }
+    tx
+}
+
 fn authorized(received: &str, expected: &str) -> bool {
     let mut difference = received.len() ^ expected.len();
     for (index, byte) in expected.bytes().enumerate() {
@@ -205,6 +227,7 @@ fn serve(
 ) {
     let mut input = Vec::new();
     let mut buffer = [0u8; 8192];
+    let mut guard = Some(read_guard(Duration::from_secs(5)));
     while !stop.load(Ordering::Acquire) {
         let mut read = 0;
         if unsafe {
@@ -231,6 +254,9 @@ fn serve(
                 return;
             }
             let line = input.drain(..=end).collect::<Vec<_>>();
+            if let Some(guard) = guard.take() {
+                let _ = guard.send(());
+            }
             let response = match serde_json::from_slice::<serde_json::Value>(&line) {
                 Ok(value)
                     if !authorized(
@@ -273,7 +299,14 @@ fn serve(
                     }
                     Err(error) => Response::failure(format!("invalid request: {error}")),
                 },
-                Err(error) => Response::failure(format!("invalid JSON: {error}")),
+                Err(error) => {
+                    write_response(
+                        pipe,
+                        Response::failure(format!("invalid JSON: {error}")),
+                        stop,
+                    );
+                    return;
+                }
             };
             if !write_response(pipe, response, stop) {
                 return;
@@ -357,6 +390,42 @@ impl Drop for AgentServer {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
+
+    #[test]
+    fn silent_clients_are_dropped_so_others_can_connect() {
+        let credentials = credentials();
+        let server = start(&credentials, |_, reply| {
+            let _ = reply.send(Response::success(serde_json::json!("ok")));
+        })
+        .unwrap();
+        let _silent = connect(&credentials);
+        let started = std::time::Instant::now();
+        let mut client = loop {
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&credentials.config.pipe)
+            {
+                Ok(file) => break file,
+                Err(_) if started.elapsed() < Duration::from_secs(9) => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        writeln!(
+            client,
+            "{}",
+            serde_json::json!({"token":credentials.token,"cmd":"state"})
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        assert!(line.contains("ok"), "{line}");
+        assert!(started.elapsed() < Duration::from_secs(9));
+        drop(server);
+        cleanup(&credentials);
+    }
 
     #[test]
     fn tokens_rotate_and_are_removed() {
