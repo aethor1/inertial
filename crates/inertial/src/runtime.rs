@@ -31,6 +31,7 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 static VISIBILITY_PENDING: AtomicBool = AtomicBool::new(false);
 static NET: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Default::default);
 
+#[cfg(not(test))]
 type Job = Box<dyn FnOnce(&mut Core) + Send>;
 type SampleJob = Box<dyn FnOnce(&mut Core, &Metrics) + Send>;
 
@@ -41,6 +42,7 @@ struct Metrics {
     net: HashMap<String, (u64, u64)>,
 }
 
+#[cfg(not(test))]
 wrap_task! {
     struct UiTask { job: Arc<Mutex<Option<Job>>> }
     impl Task {
@@ -56,11 +58,18 @@ fn later(delay: i64, job: impl FnOnce(&mut Core) + Send + 'static) {
     if STOPPED.load(Ordering::Acquire) {
         return;
     }
-    let mut task = UiTask::new(Arc::new(Mutex::new(Some(Box::new(job)))));
-    if delay == 0 {
-        post_task(ThreadId::UI, Some(&mut task));
-    } else {
-        post_delayed_task(ThreadId::UI, Some(&mut task), delay);
+    #[cfg(test)]
+    {
+        let _ = (delay, job);
+    }
+    #[cfg(not(test))]
+    {
+        let mut task = UiTask::new(Arc::new(Mutex::new(Some(Box::new(job)))));
+        if delay == 0 {
+            post_task(ThreadId::UI, Some(&mut task));
+        } else {
+            post_delayed_task(ThreadId::UI, Some(&mut task), delay);
+        }
     }
 }
 
@@ -172,24 +181,26 @@ impl BrowserSideHandler for Bridge {
                 return;
             }
             if alt {
-                match core.command(&json!({"cmd":"glance.open","url":value["url"]})) {
+                let target = value["url"].as_str().unwrap_or("");
+                if !page_request_url_allowed(target) {
+                    callback.lock().unwrap().failure(403, "disallowed url");
+                    return;
+                }
+                match core.command(&json!({"cmd":"glance.open","url":target})) {
                     Ok(reply) => callback.lock().unwrap().success_str(&reply.to_string()),
                     Err(error) => callback.lock().unwrap().failure(400, &error),
                 }
             } else if page {
                 let result = match content {
                     Some(id) => {
-                        let signal = value["cmd"].as_str().unwrap_or("").to_owned();
-                        let key = (identifier.unwrap_or_default(), frame_id, signal.clone());
-                        if value["on"] == true {
-                            core.page_signals.insert(key);
-                        } else {
-                            core.page_signals.remove(&key);
-                        }
-                        let on = core.page_signals.iter().any(|(browser, _, cmd)| {
-                            Some(*browser) == identifier && *cmd == signal
-                        });
-                        core.command(&json!({"cmd":signal,"id":id,"on":on}))
+                        let signal = value["cmd"].as_str().unwrap_or("");
+                        core.set_page_signal(
+                            identifier.unwrap_or_default(),
+                            frame_id,
+                            signal,
+                            &id,
+                            value["on"] == true,
+                        )
                     }
                     None => Ok(json!({})),
                 };
@@ -198,11 +209,21 @@ impl BrowserSideHandler for Bridge {
                     Err(error) => callback.lock().unwrap().failure(400, &error),
                 }
             } else {
-                core.bridge_command(value, browser, callback);
+                core.bridge_command(value, browser, frame_id, callback);
             }
         });
         true
     }
+}
+
+fn page_request_url_allowed(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || scheme::is_inertial_url(trimmed) {
+        return false;
+    }
+    !trimmed
+        .get(..11)
+        .is_some_and(|head| head.eq_ignore_ascii_case("javascript:"))
 }
 
 fn bridge_allowed(cmd: &str, ui: bool, trusted: bool, main: bool, content: bool) -> bool {
@@ -218,7 +239,25 @@ fn bridge_allowed(cmd: &str, ui: bool, trusted: bool, main: bool, content: bool)
     match cmd {
         "internal.ready" | "internal.painted" => ui && trusted,
         cmd if cmd.starts_with("internal.") => false,
-        _ => trusted && (ui || content),
+        "taskmgr.subscribe"
+        | "taskmgr.kill"
+        | "tab.sleep"
+        | "tab.wake"
+        | "tab.new"
+        | "tab.activate"
+        | "nav.go"
+        | "nav.back"
+        | "nav.forward"
+        | "nav.reload"
+        | "mods.list"
+        | "extensions.list"
+        | "extensions.toggle"
+        | "extensions.remove"
+        | "extensions.loadUnpacked"
+        | "extensions.import"
+        | "agent.status"
+        | "agent.toggle" => trusted && (ui || content),
+        _ => ui && trusted,
     }
 }
 
@@ -494,6 +533,15 @@ fn wake_if_protected(host: &mut impl SleepHost, id: &str) -> bool {
     }
 }
 
+fn wake_for_agent(host: &mut impl SleepHost, id: &str) -> Result<(), String> {
+    let sleep = host.model().tab(id).ok_or("unknown tab")?.sleep;
+    if sleep != SleepState::Live {
+        sleep_hooks::apply(host, Action::Wake(id.to_owned()))
+    } else {
+        host.create_browser(id)
+    }
+}
+
 fn handle_media_access(host: &mut impl SleepHost, id: &str, capturing: bool) -> bool {
     if capturing {
         host.model_mut().capturing.insert(id.to_owned());
@@ -513,6 +561,9 @@ struct Core {
     lifecycle: Lifecycle,
     page_signals: HashSet<(i32, String, String)>,
     rect: Rect,
+    overlay_open: bool,
+    split_rects: HashMap<String, Rect>,
+    glance_rect: Option<Rect>,
     state_pending: bool,
     save_generation: u64,
     ready: bool,
@@ -526,8 +577,16 @@ struct Core {
     memory_watcher: Option<platform::MemoryWatcher>,
     pending: HashMap<i32, Pending>,
     next_cdp: i32,
-    taskmgr: bool,
+    taskmgr_subscribers: HashSet<(i32, String)>,
     taskmgr_generation: u64,
+    pending_tab_closes: HashSet<String>,
+    confirmed_tab_closes: HashSet<i32>,
+    window_close_pending: bool,
+    window_close_queue: Vec<String>,
+    window_close_current: Option<i32>,
+    window_close_dialog_open: bool,
+    window_close_generation: u64,
+    window_close_deadline: Option<Instant>,
     power: Value,
     mods: Value,
     browsers: HashMap<i32, Browser>,
@@ -590,6 +649,9 @@ impl Core {
                 width: 1000,
                 height: 750,
             },
+            overlay_open: false,
+            split_rects: HashMap::new(),
+            glance_rect: None,
             state_pending: false,
             save_generation: 0,
             ready: false,
@@ -603,8 +665,16 @@ impl Core {
             memory_watcher: None,
             pending: HashMap::new(),
             next_cdp: 1,
-            taskmgr: false,
+            taskmgr_subscribers: HashSet::new(),
             taskmgr_generation: 0,
+            pending_tab_closes: HashSet::new(),
+            confirmed_tab_closes: HashSet::new(),
+            window_close_pending: false,
+            window_close_queue: Vec::new(),
+            window_close_current: None,
+            window_close_dialog_open: false,
+            window_close_generation: 0,
+            window_close_deadline: None,
             power: Value::Null,
             mods: Value::Null,
             browsers: HashMap::new(),
@@ -787,6 +857,186 @@ impl Core {
             self.model.unsaved.remove(id);
         }
     }
+    fn set_page_signal(
+        &mut self,
+        identifier: i32,
+        frame_id: String,
+        signal: &str,
+        tab_id: &str,
+        on: bool,
+    ) -> Result<Value, String> {
+        let key = (identifier, frame_id, signal.to_owned());
+        if on {
+            self.page_signals.insert(key);
+        } else {
+            self.page_signals.remove(&key);
+        }
+        let active = self
+            .page_signals
+            .iter()
+            .any(|(browser, _, cmd)| *browser == identifier && cmd == signal);
+        self.command(&json!({"cmd":signal,"id":tab_id,"on":active}))
+    }
+    fn set_taskmgr_subscription(&mut self, subscriber: (i32, String), on: bool) {
+        let was_active = !self.taskmgr_subscribers.is_empty();
+        let inserted = if on {
+            self.taskmgr_subscribers.insert(subscriber)
+        } else {
+            self.taskmgr_subscribers.remove(&subscriber);
+            false
+        };
+        let now_active = !self.taskmgr_subscribers.is_empty();
+        if now_active != was_active {
+            self.taskmgr_generation += 1;
+            if now_active {
+                self.emit_taskmgr();
+                let generation = self.taskmgr_generation;
+                later(1000, move |core| core.taskmgr_tick(generation));
+            }
+        } else if inserted {
+            self.emit_taskmgr();
+        }
+    }
+    fn clear_taskmgr_subscribers(&mut self, browser_id: i32, frame_id: Option<&str>) {
+        let was_active = !self.taskmgr_subscribers.is_empty();
+        self.taskmgr_subscribers.retain(|(browser, frame)| {
+            *browser != browser_id || frame_id.is_some_and(|source| frame != source)
+        });
+        if was_active && self.taskmgr_subscribers.is_empty() {
+            self.taskmgr_generation += 1;
+        }
+    }
+    fn should_graceful_close(&self, id: &str) -> bool {
+        id != "glance"
+            && !self.sleeping_placeholders.contains(id)
+            && !self.error_tabs.contains(id)
+            && !self.model.agent_owned.contains(id)
+            && !self
+                .model
+                .tab(id)
+                .is_some_and(|tab| tab.sleep == SleepState::Frozen)
+    }
+    fn confirm_browser_close(&mut self, id: &str, identifier: i32) {
+        self.lifecycle.mark_closing(identifier, id);
+        if self.pending_tab_closes.remove(id) {
+            self.confirmed_tab_closes.insert(identifier);
+        }
+    }
+    fn ordered_window_close_tabs(&self) -> Vec<String> {
+        let mut ordered = Vec::new();
+        let active = self.model.state.active_tab.as_deref();
+        for tab in &self.model.state.tabs {
+            if self.should_graceful_close(&tab.id)
+                && self.lifecycle.live_browser_id(&tab.id).is_some()
+                && self.model.unsaved.contains(&tab.id)
+            {
+                ordered.push(tab.id.clone());
+            }
+        }
+        if let Some(id) = active {
+            if self.should_graceful_close(id)
+                && self.lifecycle.live_browser_id(id).is_some()
+                && !ordered.iter().any(|existing| existing == id)
+            {
+                ordered.push(id.to_owned());
+            }
+        }
+        for tab in &self.model.state.tabs {
+            if self.should_graceful_close(&tab.id)
+                && self.lifecycle.live_browser_id(&tab.id).is_some()
+                && !ordered.iter().any(|existing| existing == &tab.id)
+            {
+                ordered.push(tab.id.clone());
+            }
+        }
+        ordered
+    }
+    fn cancel_window_close(&mut self) {
+        self.window_close_pending = false;
+        self.window_close_queue.clear();
+        self.window_close_current = None;
+        self.window_close_dialog_open = false;
+        self.window_close_deadline = None;
+        self.window_close_generation += 1;
+    }
+    fn finish_window_close(&mut self) {
+        self.cancel_window_close();
+        self.close_all();
+        if let Some(window) = self.window.clone() {
+            window.close();
+        }
+    }
+    fn arm_window_close_timeout(&mut self) {
+        self.window_close_generation += 1;
+        self.window_close_deadline = Some(Instant::now() + Duration::from_millis(1500));
+        let generation = self.window_close_generation;
+        later(1500, move |core| core.timeout_window_close(generation));
+    }
+    fn mark_window_close_dialog(&mut self, identifier: i32) {
+        if self.window_close_pending && self.window_close_current == Some(identifier) {
+            self.window_close_dialog_open = true;
+        }
+    }
+    fn on_window_close_confirmed(&mut self, identifier: i32) -> bool {
+        if !self.window_close_pending || self.window_close_current != Some(identifier) {
+            return false;
+        }
+        self.window_close_current = None;
+        if std::mem::take(&mut self.window_close_dialog_open) {
+            self.arm_window_close_timeout();
+        }
+        true
+    }
+    fn timeout_window_close(&mut self, generation: u64) {
+        if !self.window_close_pending
+            || self.closing
+            || generation != self.window_close_generation
+            || self.window_close_dialog_open
+        {
+            return;
+        }
+        self.finish_window_close();
+    }
+    fn begin_window_close(&mut self) -> Option<Browser> {
+        self.window_close_queue = self.ordered_window_close_tabs();
+        let Some(browser) = self.pop_next_window_close_browser() else {
+            self.cancel_window_close();
+            return None;
+        };
+        self.window_close_pending = true;
+        self.window_close_dialog_open = false;
+        self.arm_window_close_timeout();
+        Some(browser)
+    }
+    fn pop_next_window_close_browser(&mut self) -> Option<Browser> {
+        while !self.window_close_queue.is_empty() {
+            let id = self.window_close_queue.remove(0);
+            if let Some(browser) = self.browser(&id) {
+                self.restore_priority(&id);
+                self.window_close_current = Some(browser.identifier());
+                return Some(browser);
+            }
+        }
+        self.window_close_current = None;
+        None
+    }
+    fn advance_window_close(&mut self) -> Option<Browser> {
+        if !self.window_close_pending {
+            return None;
+        }
+        if self
+            .window_close_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.finish_window_close();
+            return None;
+        }
+        if let Some(browser) = self.pop_next_window_close_browser() {
+            return Some(browser);
+        }
+        self.finish_window_close();
+        None
+    }
     fn create_browser_at(&mut self, id: &str, url: &str) -> Result<(), String> {
         if self.closing {
             return Err("browser is closing".into());
@@ -835,11 +1085,7 @@ impl Core {
         };
         self.sleeping_placeholders.remove(id);
         self.error_tabs.remove(id);
-        self.create_browser_at(id, &url)?;
-        if let Some(tab) = self.model.tab_mut(id) {
-            tab.sleep = SleepState::Live;
-        }
-        Ok(())
+        self.create_browser_at(id, &url)
     }
     fn ensure_sleeping(&mut self, id: &str) -> Result<(), String> {
         if self.closing {
@@ -852,9 +1098,11 @@ impl Core {
     }
     fn close_content(&mut self, id: &str) {
         self.restore_priority(id);
+        self.pending_tab_closes.remove(id);
         self.pids.remove(id);
         self.view_hidden.remove(id);
         if let Some(identifier) = self.lifecycle.begin_close(id) {
+            self.clear_taskmgr_subscribers(identifier, None);
             if let Some(entry) = self
                 .content
                 .get(id)
@@ -930,6 +1178,13 @@ impl Core {
             .map(|s| s.ratios.clone())
             .unwrap_or_default();
         let boxes = split_rects(&self.rect, visible.len(), layout, &ratios);
+        let scale = self
+            .window
+            .as_ref()
+            .and_then(|w| w.display())
+            .map(|d| d.device_scale_factor())
+            .unwrap_or(1.0);
+        let glance_open = self.model.state.glance.is_some();
         for (id, entry) in &self.content {
             if id == "glance"
                 || self
@@ -939,38 +1194,30 @@ impl Core {
                 continue;
             }
             let index = visible.iter().position(|v| v == id);
-            position(
-                entry,
-                index.and_then(|i| boxes.get(i)),
-                self.window
-                    .as_ref()
-                    .and_then(|w| w.display())
-                    .map(|d| d.device_scale_factor())
-                    .unwrap_or(1.0),
+            let bounds = resolve_pane_bounds(
+                id,
+                index,
+                &boxes,
+                &self.split_rects,
+                self.overlay_open,
+                glance_open,
             );
+            position(entry, bounds.as_ref(), scale);
         }
-        if self.model.state.glance.is_some() {
+        if glance_open {
             self.ensure("glance")?;
             if let Some(entry) = self.content.get("glance").filter(|entry| {
                 !self
                     .lifecycle
                     .is_closing_browser(entry.browser.identifier())
             }) {
-                let inset = 36.min(self.rect.width / 8).min(self.rect.height / 8);
-                position(
-                    entry,
-                    Some(&Rect {
-                        x: self.rect.x + inset,
-                        y: self.rect.y + inset,
-                        width: self.rect.width - inset * 2,
-                        height: self.rect.height - inset * 2,
-                    }),
-                    self.window
-                        .as_ref()
-                        .and_then(|w| w.display())
-                        .map(|d| d.device_scale_factor())
-                        .unwrap_or(1.0),
+                let bounds = resolve_glance_bounds(
+                    &self.rect,
+                    self.glance_rect.as_ref(),
+                    self.overlay_open,
+                    true,
                 );
+                position(entry, bounds.as_ref(), scale);
             }
         } else {
             self.close_content("glance");
@@ -1036,8 +1283,38 @@ impl Core {
                 self.emit("state", &serde_json::to_value(&self.model.state).unwrap());
                 self.emit("power", &self.power);
                 self.emit("mods", &self.mods);
+                if !self.taskmgr_subscribers.is_empty() {
+                    self.emit_taskmgr();
+                }
             }
         }
+    }
+    fn view_visibility(&self, id: &str, media: bool) -> (bool, bool) {
+        let glance_open = self.model.state.glance.is_some();
+        let visible = if id == "ui" {
+            true
+        } else if id == "glance" {
+            glance_open
+        } else if let Some(split) = &self.model.state.split {
+            split.tab_ids.iter().any(|tab| tab == id)
+        } else {
+            self.model.state.active_tab.as_deref() == Some(id)
+        };
+        let obscured = if id == "ui" {
+            false
+        } else if id == "glance" {
+            self.overlay_open
+        } else {
+            self.overlay_open || glance_open
+        };
+        let hidden = resources::hidden(
+            visible,
+            self.window_covered,
+            media,
+            self.model.agent_owned.contains(id),
+        );
+        let native_visible = visible && !obscured && !hidden;
+        (hidden, native_visible)
     }
     fn update_view_visibility(&mut self) {
         if self.closing {
@@ -1057,22 +1334,8 @@ impl Core {
             views.push(("ui".into(), browser));
         }
         for (id, browser) in views {
-            let visible = id == "ui"
-                || (id == "glance" && self.model.state.glance.is_some())
-                || self.model.state.active_tab.as_deref() == Some(&id)
-                || self
-                    .model
-                    .state
-                    .split
-                    .as_ref()
-                    .is_some_and(|split| split.tab_ids.contains(&id));
-            let hidden = resources::hidden(
-                visible,
-                self.window_covered,
-                self.media_running(&id, &browser),
-                self.model.agent_owned.contains(&id),
-            );
-            let native_visible = visible && !hidden;
+            let (hidden, native_visible) =
+                self.view_visibility(&id, self.media_running(&id, &browser));
             if self.view_hidden.get(&id) == Some(&(hidden, native_visible)) {
                 continue;
             }
@@ -1113,6 +1376,7 @@ impl Core {
         &mut self,
         value: Value,
         browser: Option<Browser>,
+        frame_id: String,
         callback: Arc<Mutex<dyn BrowserSideCallback>>,
     ) {
         if self.closing {
@@ -1120,6 +1384,16 @@ impl Core {
             return;
         }
         let cmd = value["cmd"].as_str().unwrap_or("");
+        if cmd == "taskmgr.subscribe" {
+            let on = value["on"].as_bool().unwrap_or(false);
+            let subscriber = (
+                browser.as_ref().map(|b| b.identifier()).unwrap_or(0),
+                frame_id,
+            );
+            self.set_taskmgr_subscription(subscriber, on);
+            callback.lock().unwrap().success_str("{}");
+            return;
+        }
         if cmd == "extensions.loadUnpacked" && value.get("path").and_then(Value::as_str).is_none() {
             let host = browser.and_then(|b| b.host()).or_else(|| {
                 self.ui
@@ -1182,6 +1456,9 @@ impl Core {
             return Err("browser is closing".into());
         }
         let cmd = value["cmd"].as_str().ok_or("missing cmd")?;
+        if !cmd.starts_with("internal.") && cmd != "ui.layout" {
+            self.cancel_window_close();
+        }
         let id = value["id"]
             .as_str()
             .map(str::to_owned)
@@ -1308,6 +1585,39 @@ impl Core {
                 if let Some(compact) = value["compact"].as_bool() {
                     self.model.state.compact = compact;
                 }
+                if let Some(open) = value["overlayOpen"].as_bool() {
+                    self.overlay_open = open;
+                }
+                if let Some(map) = value.get("splitRects").and_then(Value::as_object) {
+                    self.split_rects.clear();
+                    for (tab_id, rect) in map {
+                        if let Some(parsed) = parse_rect(rect) {
+                            self.split_rects.insert(tab_id.clone(), parsed);
+                        }
+                    }
+                }
+                if let Some(glance) = value.get("glanceRect") {
+                    self.glance_rect = parse_rect(glance);
+                }
+            }
+            "tab.close" => {
+                let target = value["id"].as_str().ok_or("missing or invalid id")?;
+                if self.model.tab(target).is_none() {
+                    return Err("unknown tab".into());
+                }
+                if self.should_graceful_close(target) {
+                    if let Some(browser) = self.browser(target) {
+                        self.restore_priority(target);
+                        self.pending_tab_closes.insert(target.to_owned());
+                        if let Some(host) = browser.host() {
+                            host.close_browser(0);
+                        }
+                        return Ok(json!({}));
+                    }
+                }
+                self.pending_tab_closes.remove(target);
+                self.sleeping_placeholders.remove(target);
+                self.model.close_tab(target)?;
             }
             "tab.sleep" => {
                 sleep_hooks::apply(self, Action::Discard(id.clone()))?;
@@ -1345,14 +1655,14 @@ impl Core {
                 self.model.command(value)?;
                 let was_placeholder = self.sleeping_placeholders.remove(&id);
                 self.error_tabs.remove(&id);
-                if let Some(tab) = self.model.tab_mut(&id) {
-                    tab.sleep = SleepState::Live;
-                }
                 if was_placeholder {
+                    if let Some(tab) = self.model.tab_mut(&id) {
+                        tab.sleep = SleepState::Live;
+                    }
                     self.close_content(&id);
                     self.ensure(&id)?;
                 } else {
-                    self.ensure(&id)?;
+                    wake_for_agent(self, &id)?;
                     let url = self.model.tab(&id).ok_or("unknown tab")?.url.clone();
                     if let Some(frame) = self.browser(&id).and_then(|b| b.main_frame()) {
                         frame.load_url(Some(&CefString::from(url.as_str())));
@@ -1380,15 +1690,7 @@ impl Core {
             }
             "taskmgr.subscribe" => {
                 let on = value["on"].as_bool().unwrap_or(false);
-                if on != self.taskmgr {
-                    self.taskmgr = on;
-                    self.taskmgr_generation += 1;
-                    if on {
-                        self.emit_taskmgr();
-                        let generation = self.taskmgr_generation;
-                        later(1000, move |core| core.taskmgr_tick(generation));
-                    }
-                }
+                self.set_taskmgr_subscription((0, String::new()), on);
                 return Ok(json!({}));
             }
             "taskmgr.kill" => {
@@ -1818,6 +2120,27 @@ impl Core {
             }
             self.save_history();
         }
+        if self
+            .view_hidden
+            .remove("ui")
+            .is_some_and(|(hidden, _)| hidden)
+        {
+            if let Some(host) = self
+                .ui
+                .as_ref()
+                .and_then(|view| view.browser())
+                .and_then(|browser| browser.host())
+            {
+                let message = serde_json::to_vec(&json!({
+                    "id": 1,
+                    "method": "Page.setWebLifecycleState",
+                    "params": {"state": "active"}
+                }))
+                .unwrap();
+                let _ = host.send_dev_tools_message(Some(&message));
+                host.was_hidden(0);
+            }
+        }
         self.lifecycle.cancel_all_creations();
         let ids: Vec<_> = self.content.keys().cloned().collect();
         for id in ids {
@@ -1849,6 +2172,40 @@ impl Core {
     }
     fn wake_protected(&mut self, id: &str) -> bool {
         wake_if_protected(self, id)
+    }
+    fn update_address(&mut self, id: &str, url: String) -> bool {
+        if pages::is_transient_url(&url) {
+            return false;
+        }
+        self.error_tabs.remove(id);
+        self.sleeping_placeholders.remove(id);
+        if id == "glance" {
+            if let Some(glance) = &mut self.model.state.glance {
+                glance.url = url;
+                return true;
+            }
+            return false;
+        }
+        if let Some(tab) = self.model.tab_mut(id) {
+            tab.url = url;
+            return true;
+        }
+        false
+    }
+    fn focus_split_tab(&mut self, id: &str) -> bool {
+        if self.model.agent_owned.contains(id) {
+            return false;
+        }
+        let in_split = self
+            .model
+            .state
+            .split
+            .as_ref()
+            .is_some_and(|split| split.tab_ids.iter().any(|tab| tab == id));
+        if !in_split || self.model.state.active_tab.as_deref() == Some(id) {
+            return false;
+        }
+        self.model.activate(id).is_ok()
     }
     fn update_mods(&mut self) {
         let directory = platform::mods_dir();
@@ -1921,20 +2278,23 @@ impl Core {
         later(30000, |core| core.power_tick());
     }
     fn taskmgr_tick(&mut self, generation: u64) {
-        if self.closing || !self.taskmgr || generation != self.taskmgr_generation {
+        if self.closing
+            || self.taskmgr_subscribers.is_empty()
+            || generation != self.taskmgr_generation
+        {
             return;
         }
         self.emit_taskmgr();
         later(1000, move |core| core.taskmgr_tick(generation));
     }
     fn emit_taskmgr(&mut self) {
-        if self.window_covered {
+        if self.window_covered || self.taskmgr_subscribers.is_empty() {
             return;
         }
         self.with_sample(
             true,
             Box::new(|core, metrics| {
-                if core.taskmgr && !core.closing {
+                if !core.taskmgr_subscribers.is_empty() && !core.closing {
                     let snapshot = core.task_snapshot(metrics);
                     core.emit("taskmgr", &snapshot);
                 }
@@ -2067,7 +2427,8 @@ impl Core {
                 }
                 "quit" => {
                     later(50, |core| {
-                        if let Some(window) = &core.window {
+                        core.close_all();
+                        if let Some(window) = core.window.clone() {
                             window.close();
                         }
                     });
@@ -2116,7 +2477,7 @@ impl Core {
             if self.sleeping_placeholders.remove(&id) {
                 self.close_content(&id);
             }
-            self.ensure(&id)?;
+            wake_for_agent(self, &id)?;
             if self.browser(&id).is_none() {
                 if std::time::Instant::now() >= deadline {
                     return Err("browser creation timed out".into());
@@ -2444,7 +2805,7 @@ fn navigation_context_lost(result: &Value) -> bool {
         || message.contains("inspected target navigated")
 }
 
-const PAGE_HOOKS: &str = "(()=>{const q=m=>window.cefQuery&&window.cefQuery({request:JSON.stringify(m),onSuccess:()=>{},onFailure:()=>{}});let a=false,f=false;document.addEventListener('click',e=>{const l=e.target.closest&&e.target.closest('a[href]');if(e.altKey&&l){e.preventDefault();e.stopImmediatePropagation();q({cmd:'internal.altclick',url:l.href})}},true);const s=()=>{const p=[...document.querySelectorAll('audio,video')].some(m=>!m.paused&&!m.ended&&!m.muted&&m.volume>0);if(p!==a){a=p;q({cmd:'internal.audible',on:p})}};for(const t of ['play','playing','pause','ended','volumechange','emptied'])document.addEventListener(t,s,true);document.addEventListener('input',e=>{if(!f&&e.isTrusted){f=true;q({cmd:'internal.form',on:true})}},true);document.addEventListener('submit',()=>{if(f){f=false;q({cmd:'internal.form',on:false})}},true)})()";
+const PAGE_HOOKS: &str = "(()=>{const q=m=>window.cefQuery&&window.cefQuery({request:JSON.stringify(m),onSuccess:()=>{},onFailure:()=>{}});let a=false,f=false;const ms=new Set(),cs=new Set(),seen=new WeakSet(),df=new Set(),cm=new WeakMap();document.addEventListener('click',e=>{const l=e.target.closest&&e.target.closest('a[href]');if(e.altKey&&l){e.preventDefault();e.stopImmediatePropagation();q({cmd:'internal.altclick',url:l.href})}},true);const playing=m=>!m.paused&&!m.ended&&!m.muted&&m.volume>0;const s=()=>{for(const m of [...ms])if(!playing(m))ms.delete(m);for(const c of [...cs])if(c.state!=='running')cs.delete(c);const p=ms.size>0||cs.size>0||[...document.querySelectorAll('audio,video')].some(playing);if(p!==a){a=p;q({cmd:'internal.audible',on:p})}};const wm=m=>{if(!m||seen.has(m))return;seen.add(m);const u=()=>{if(playing(m))ms.add(m);else ms.delete(m);s()};for(const t of ['play','playing','pause','ended','volumechange','emptied'])m.addEventListener(t,u);u()};for(const t of ['play','playing','pause','ended','volumechange','emptied'])document.addEventListener(t,e=>{if(e.target&&typeof e.target.paused==='boolean')wm(e.target);s()},true);if(typeof HTMLMediaElement==='function'&&HTMLMediaElement.prototype){const op=HTMLMediaElement.prototype.play;if(typeof op==='function'){HTMLMediaElement.prototype.play=function(){wm(this);const r=op.apply(this,arguments);if(r&&typeof r.then==='function')r.then(()=>wm(this),()=>s());else s();return r}}}const wc=c=>{if(!c||seen.has(c))return;seen.add(c);const u=()=>{if(c.state==='running')cs.add(c);else cs.delete(c);s()};if(typeof c.addEventListener==='function')c.addEventListener('statechange',u);u()};for(const k of ['AudioContext','webkitAudioContext']){const C=window[k];if(typeof C==='function'){let W=cm.get(C);if(!W){W=new Proxy(C,{construct(t,args,nt){const c=Reflect.construct(t,args,nt);wc(c);return c}});cm.set(C,W)}try{window[k]=W}catch(_){}}}const AC=window.AudioContext||window.webkitAudioContext;if(AC&&AC.prototype&&typeof AC.prototype.resume==='function'){const or=AC.prototype.resume;AC.prototype.resume=function(){wc(this);const r=or.apply(this,arguments);if(r&&typeof r.then==='function')r.then(()=>wc(this),()=>s());return r}}const sf=()=>{const on=df.size>0;if(on!==f){f=on;q({cmd:'internal.form',on})}};document.addEventListener('input',e=>{if(e.isTrusted){df.add(e.target&&e.target.form?e.target.form:document);sf()}},true);document.addEventListener('reset',e=>{if(!e.defaultPrevented){df.delete(e.target);sf()}},false)})()";
 
 fn now_secs() -> u64 {
     crate::model::now_ms() / 1000
@@ -2542,6 +2903,63 @@ fn number(value: &Value, key: &str, default: i32) -> i32 {
         .unwrap_or(default)
 }
 
+fn parse_rect(value: &Value) -> Option<Rect> {
+    let x = value.get("x")?.as_f64().filter(|n| n.is_finite())?;
+    let y = value.get("y")?.as_f64().filter(|n| n.is_finite())?;
+    let width = value.get("width")?.as_f64().filter(|n| n.is_finite())?;
+    let height = value.get("height")?.as_f64().filter(|n| n.is_finite())?;
+    let width = width.clamp(-32000.0, 32000.0) as i32;
+    let height = height.clamp(-32000.0, 32000.0) as i32;
+    (width > 0 && height > 0).then(|| Rect {
+        x: x.clamp(-32000.0, 32000.0) as i32,
+        y: y.clamp(-32000.0, 32000.0) as i32,
+        width,
+        height,
+    })
+}
+
+fn resolve_pane_bounds(
+    id: &str,
+    index: Option<usize>,
+    fallback: &[Rect],
+    reported: &HashMap<String, Rect>,
+    overlay_open: bool,
+    glance_open: bool,
+) -> Option<Rect> {
+    if overlay_open || glance_open {
+        return None;
+    }
+    let index = index?;
+    if fallback.len() > 1 {
+        if let Some(rect) = reported.get(id) {
+            return Some(rect.clone());
+        }
+    }
+    fallback.get(index).cloned()
+}
+
+fn resolve_glance_bounds(
+    content_rect: &Rect,
+    reported: Option<&Rect>,
+    overlay_open: bool,
+    glance_open: bool,
+) -> Option<Rect> {
+    if !glance_open || overlay_open {
+        return None;
+    }
+    if let Some(rect) = reported {
+        return Some(rect.clone());
+    }
+    let inset = 36.min(content_rect.width / 8).min(content_rect.height / 8);
+    let header = 38;
+    Some(Rect {
+        x: content_rect.x + inset,
+        y: content_rect.y + inset + header,
+        width: (content_rect.width - inset * 2).max(1),
+        height: (content_rect.height - inset * 2 - header).max(1),
+    })
+}
+
 fn position(entry: &Content, bounds: Option<&Rect>, scale: f32) {
     if let Some(host) = entry.browser.host() {
         unsafe {
@@ -2561,7 +2979,7 @@ fn position(entry: &Content, bounds: Option<&Rect>, scale: f32) {
     }
 }
 
-fn close_child(browser: &Browser) {
+fn detach_child(browser: &Browser) {
     if let Some(host) = browser.host() {
         // shortcut: CEF forwards native child close to the root HWND, remove detachment when child close is fixed upstream
         unsafe {
@@ -2569,6 +2987,12 @@ fn close_child(browser: &Browser) {
             ShowWindow(window, SW_HIDE);
             SetParent(window, std::ptr::null_mut());
         }
+    }
+}
+
+fn close_child(browser: &Browser) {
+    detach_child(browser);
+    if let Some(host) = browser.host() {
         host.close_browser(1);
     }
 }
@@ -2701,7 +3125,6 @@ wrap_render_process_handler! {
                 if frame.is_main() != 0 && scheme::is_trusted_url(&url) {
                     frame.execute_java_script(Some(&CefString::from(BRIDGE_HOOKS)), None, 0);
                 } else if !url.starts_with("inertial://") {
-                    // shortcut: audible tracks <audio>/<video> elements only, add Web Audio detection if background synth pages get frozen
                     frame.execute_java_script(Some(&CefString::from(PAGE_HOOKS)), None, 0);
                 }
             }
@@ -2787,7 +3210,27 @@ wrap_window_delegate! {
             later(0, |core| { core.close_all(); core.window = None; if core.lifecycle.can_quit() { quit_message_loop(); } });
         }
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
-            later(0, |core| core.close_all());
+            let next_browser = CORE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let core = guard.as_mut()?;
+                if core.closing {
+                    return None;
+                }
+                if let Some(browser) = core.begin_window_close() {
+                    Some(browser)
+                } else {
+                    core.close_all();
+                    None
+                }
+            });
+            if let Some(browser) = next_browser {
+                if let Some(host) = browser.host() {
+                    host.close_browser(0);
+                }
+                return 0;
+            }
             self.ui.browser().and_then(|b| b.host()).map(|h| h.try_close_browser()).unwrap_or(1)
         }
         fn can_resize(&self, _window: Option<&mut Window>) -> i32 { 1 }
@@ -2803,7 +3246,14 @@ wrap_client! {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(LifeSpan::new(self.id.clone(), self.generation)) }
         fn load_handler(&self) -> Option<LoadHandler> { Some(Loading::new(self.id.clone())) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(Display::new(self.id.clone())) }
-        fn keyboard_handler(&self) -> Option<KeyboardHandler> { (self.id != "external").then(Keyboard::new) }
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            (self.id != "ui" && self.id != "external" && self.id != "glance")
+                .then(|| Focus::new(self.id.clone()))
+        }
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            (self.id != "ui" && self.id != "external" && self.id != "glance").then(JsDialog::new)
+        }
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> { (self.id != "external").then(|| Keyboard::new(self.id.clone())) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(Navigation::new(self.id.clone())) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(Downloads::new(self.id.clone())) }
         fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, process: ProcessId, message: Option<&mut ProcessMessage>) -> i32 {
@@ -2812,8 +3262,9 @@ wrap_client! {
                 let source = frame.as_deref().map(|frame| CefString::from(&frame.identifier()).to_string());
                 let id = self.id.clone();
                 later(0, move |core| {
-                    if core.current_browser(&id, identifier) {
-                        if let (Some(identifier), Some(source)) = (identifier, source) {
+                    if let (Some(identifier), Some(source)) = (identifier, source) {
+                        core.clear_taskmgr_subscribers(identifier, Some(&source));
+                        if core.current_browser(&id, Some(identifier)) {
                             core.clear_frame_signals(&id, identifier, Some(&source));
                             core.changed();
                         }
@@ -2935,6 +3386,49 @@ wrap_life_span_handler! {
                 }
             });
         }
+        fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
+            if self.id != "ui" && self.id != "external" {
+                if let Some(browser) = browser.as_deref() {
+                    detach_child(browser);
+                    let identifier = browser.identifier();
+                    let id = self.id.clone();
+                    let advance = CORE.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(core) = guard.as_mut() {
+                                core.confirm_browser_close(&id, identifier);
+                                return Some(core.on_window_close_confirmed(identifier));
+                            }
+                        }
+                        None
+                    });
+                    match advance {
+                        Some(true) => {
+                            later(0, |core| {
+                                if let Some(next) = core.advance_window_close() {
+                                    if let Some(host) = next.host() {
+                                        host.close_browser(0);
+                                    }
+                                }
+                            });
+                        }
+                        Some(false) => {}
+                        None => {
+                            later(0, move |core| {
+                                core.confirm_browser_close(&id, identifier);
+                                if core.on_window_close_confirmed(identifier) {
+                                    if let Some(next) = core.advance_window_close() {
+                                        if let Some(host) = next.host() {
+                                            host.close_browser(0);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            0
+        }
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             router().on_before_close(browser.as_deref().cloned());
             let id = self.id.clone();
@@ -2942,14 +3436,22 @@ wrap_life_span_handler! {
             later(0, move |core| {
                 core.browsers.remove(&identifier);
                 core.page_signals.retain(|(browser, _, _)| *browser != identifier);
-                let tab_wants_live = core
-                    .model
-                    .tab(&id)
-                    .is_some_and(|tab| tab.sleep != SleepState::Discarded);
-                let closed = core
-                    .lifecycle
-                    .on_before_close(&id, identifier, core.closing, tab_wants_live);
+                core.clear_taskmgr_subscribers(identifier, None);
+                let confirmed_close = core.confirmed_tab_closes.remove(&identifier);
+                let tab_wants_live = !confirmed_close
+                    && core
+                        .model
+                        .tab(&id)
+                        .is_some_and(|tab| tab.sleep != SleepState::Discarded);
+                let closed = core.lifecycle.on_before_close(
+                    &id,
+                    identifier,
+                    core.closing || core.window_close_pending,
+                    tab_wants_live,
+                );
                 if closed.removed_active {
+                    core.restore_priority(&id);
+                    core.view_hidden.remove(&id);
                     core.content.remove(&id);
                     core.pids.remove(&id);
                     core.downloads.remove(&id);
@@ -2969,6 +3471,9 @@ wrap_life_span_handler! {
                         }
                     }
                 }
+                if confirmed_close {
+                    let _ = core.model.close_tab(&id);
+                }
                 if id == "ui" {
                     core.ui = None;
                     core.close_all();
@@ -2976,6 +3481,14 @@ wrap_life_span_handler! {
                 if core.closing {
                     if core.lifecycle.can_quit() {
                         quit_message_loop();
+                    }
+                } else if core.window_close_pending {
+                    if core.on_window_close_confirmed(identifier) {
+                        if let Some(next) = core.advance_window_close() {
+                            if let Some(host) = next.host() {
+                                host.close_browser(0);
+                            }
+                        }
                     }
                 } else {
                     if closed.should_recreate {
@@ -2989,6 +3502,7 @@ wrap_life_span_handler! {
         fn on_before_popup(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _popup_id: i32, url: Option<&CefString>, _name: Option<&CefString>, _disposition: WindowOpenDisposition, _gesture: i32, _features: Option<&PopupFeatures>, _window: Option<&mut WindowInfo>, _client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>, _extra: Option<&mut Option<DictionaryValue>>, _no_js: Option<&mut i32>) -> i32 {
             if self.id == "external" { return 0; }
             let url = url.map(CefString::to_string).unwrap_or_default();
+            if self.id != "ui" && !page_request_url_allowed(&url) { return 1; }
             later(0, move |core| { let _ = core.command(&json!({"cmd":"tab.new","url":url})); }); 1
         }
     }
@@ -3016,6 +3530,7 @@ wrap_load_handler! {
                     core.sleeping_placeholders.remove(&id);
                 }
                 if let Some(identifier) = identifier {
+                    core.clear_taskmgr_subscribers(identifier, if main { None } else { source.as_deref() });
                     core.clear_frame_signals(&id, identifier, if main { None } else { source.as_deref() });
                 }
             });
@@ -3107,10 +3622,9 @@ wrap_display_handler! {
             let identifier = browser.map(|browser| browser.identifier());
             later(0, move |core| {
                 if !core.current_browser(&id, identifier) { return; }
-                if pages::is_transient_url(&url) { return; }
-                core.error_tabs.remove(&id);
-                core.sleeping_placeholders.remove(&id);
-                if let Some(tab) = core.model.tab_mut(&id) { tab.url = url; core.changed(); }
+                if core.update_address(&id, url) {
+                    core.changed();
+                }
             });
         }
         fn on_media_access_change(&self, browser: Option<&mut Browser>, video: i32, audio: i32) {
@@ -3137,17 +3651,68 @@ wrap_display_handler! {
     }
 }
 
+wrap_jsdialog_handler! {
+    struct JsDialog;
+    impl JsdialogHandler {
+        fn on_before_unload_dialog(
+            &self,
+            browser: Option<&mut Browser>,
+            _message_text: Option<&CefString>,
+            _is_reload: i32,
+            _callback: Option<&mut JsdialogCallback>,
+        ) -> i32 {
+            if let Some(identifier) = browser.map(|b| b.identifier()) {
+                let marked = CORE.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(core) = guard.as_mut() {
+                            core.mark_window_close_dialog(identifier);
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if !marked {
+                    later(0, move |core| core.mark_window_close_dialog(identifier));
+                }
+            }
+            0
+        }
+    }
+}
+
+wrap_focus_handler! {
+    struct Focus { id: String }
+    impl FocusHandler {
+        fn on_got_focus(&self, browser: Option<&mut Browser>) {
+            let id = self.id.clone();
+            let identifier = browser.map(|browser| browser.identifier());
+            later(0, move |core| {
+                if core.current_browser(&id, identifier) && core.focus_split_tab(&id) {
+                    core.changed();
+                }
+            });
+        }
+    }
+}
+
 wrap_keyboard_handler! {
-    struct Keyboard;
+    struct Keyboard { id: String }
     impl KeyboardHandler {
-        fn on_pre_key_event(&self, _browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os: Option<&mut cef::sys::MSG>, shortcut: Option<&mut i32>) -> i32 {
+        fn on_pre_key_event(&self, browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os: Option<&mut cef::sys::MSG>, shortcut: Option<&mut i32>) -> i32 {
             let Some(event) = event else { return 0; };
             if event.type_ != KeyEventType::RAWKEYDOWN && event.type_ != KeyEventType::KEYDOWN { return 0; }
             let key = event.windows_key_code; let modifiers = event.modifiers;
             let handled = (modifiers & 4 != 0 && matches!(key, 9 | 49..=57 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 12 == 12 && matches!(key, 67 | 83)) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
             if !handled { return 0; }
             if let Some(shortcut) = shortcut { *shortcut = 1; }
-            later(0, move |core| core.shortcut(key, modifiers)); 1
+            let id = self.id.clone();
+            let identifier = browser.map(|browser| browser.identifier());
+            later(0, move |core| {
+                if id != "ui" && id != "glance" && core.current_browser(&id, identifier) {
+                    core.focus_split_tab(&id);
+                }
+                core.shortcut(key, modifiers);
+            }); 1
         }
     }
 }
@@ -3156,9 +3721,11 @@ wrap_request_handler! {
     struct Navigation { id: String }
     impl RequestHandler {
         fn on_before_browse(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _gesture: i32, _redirect: i32) -> i32 {
+            let url = request.map(|r| CefString::from(&r.url()).to_string()).unwrap_or_default();
             if self.id == "ui" {
-                let url = request.map(|r| CefString::from(&r.url()).to_string()).unwrap_or_default();
                 if !url.starts_with("inertial://ui/") { return 1; }
+            } else if scheme::is_shell_url(&url) {
+                return 1;
             }
             router().on_before_browse(browser.cloned(), frame.cloned()); 0
         }
@@ -3173,6 +3740,9 @@ wrap_request_handler! {
                     | TerminationStatus::PROCESS_OOM
             );
             later(0, move |core| {
+                if let Some(identifier) = identifier {
+                    core.clear_taskmgr_subscribers(identifier, None);
+                }
                 if id == "ui" || core.current_browser(&id, identifier) {
                     core.pids.remove(&id);
                 }
@@ -3198,6 +3768,7 @@ wrap_request_handler! {
         }
         fn on_open_urlfrom_tab(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, url: Option<&CefString>, _disposition: WindowOpenDisposition, _gesture: i32) -> i32 {
             let url = url.map(CefString::to_string).unwrap_or_default();
+            if self.id != "ui" && !page_request_url_allowed(&url) { return 1; }
             later(0, move |core| { let _ = core.command(&json!({"cmd":"tab.new","url":url})); }); 1
         }
     }
@@ -3314,6 +3885,16 @@ mod tests {
         assert!(bridge_allowed("taskmgr.kill", false, true, true, true));
         assert!(!bridge_allowed("taskmgr.kill", false, false, true, true));
         assert!(!bridge_allowed("tab.close", true, true, false, false));
+        assert!(bridge_allowed("ui.layout", true, true, true, false));
+        assert!(!bridge_allowed("ui.layout", false, true, true, true));
+        assert!(!bridge_allowed("glance.open", false, true, true, true));
+        assert!(!bridge_allowed("settings.set", false, true, true, true));
+        assert!(!bridge_allowed("tab.close", false, true, true, true));
+        assert!(page_request_url_allowed("https://example.com"));
+        assert!(!page_request_url_allowed("inertial://ui/index.html"));
+        assert!(!page_request_url_allowed("  INERTIAL://taskmanager"));
+        assert!(!page_request_url_allowed("javascript:alert(1)"));
+        assert!(!page_request_url_allowed(""));
     }
     #[test]
     fn deferred_agent_command_does_not_survive_reenable() {
@@ -3701,5 +4282,413 @@ mod tests {
         assert_eq!(commands[0]["cmd"], "cmd-5");
         assert_eq!(commands[49]["cmd"], "cmd-54");
         assert_eq!(commands[49]["ok"], true);
+    }
+
+    #[test]
+    fn glance_address_change_updates_expand_url() {
+        let mut core = Core::new(Model::default(), PathBuf::new());
+        core.model
+            .command(&json!({"cmd":"glance.open","url":"https://a.example"}))
+            .unwrap();
+        assert!(core.update_address("glance", "https://b.example/path".into()));
+        assert_eq!(
+            core.model.state.glance.as_ref().unwrap().url,
+            "https://b.example/path"
+        );
+        core.model.command(&json!({"cmd":"glance.expand"})).unwrap();
+        let active = core.model.state.active_tab.clone().unwrap();
+        assert_eq!(
+            core.model.tab(&active).unwrap().url,
+            "https://b.example/path"
+        );
+    }
+
+    #[test]
+    fn overlay_hides_content_and_uses_reported_split_and_glance_rects() {
+        let tuple = |r: Option<Rect>| r.map(|r| (r.x, r.y, r.width, r.height));
+        let content = Rect {
+            x: 260,
+            y: 12,
+            width: 1000,
+            height: 750,
+        };
+        let fallback = split_rects(&content, 2, "row", &[0.5, 0.5]);
+        let mut reported = HashMap::new();
+        let pane_a = Rect {
+            x: 260,
+            y: 40,
+            width: 498,
+            height: 722,
+        };
+        reported.insert("a".to_string(), pane_a.clone());
+        assert_eq!(
+            tuple(resolve_pane_bounds(
+                "a",
+                Some(0),
+                &fallback,
+                &reported,
+                false,
+                false
+            )),
+            tuple(Some(pane_a))
+        );
+        assert_eq!(
+            tuple(resolve_pane_bounds(
+                "b",
+                Some(1),
+                &fallback,
+                &reported,
+                false,
+                false
+            )),
+            tuple(Some(fallback[1].clone()))
+        );
+        assert_eq!(
+            tuple(resolve_pane_bounds(
+                "a",
+                Some(0),
+                &fallback,
+                &reported,
+                true,
+                false
+            )),
+            None
+        );
+        assert_eq!(
+            tuple(resolve_pane_bounds(
+                "a",
+                Some(0),
+                &fallback,
+                &reported,
+                false,
+                true
+            )),
+            None
+        );
+        let glance_body = Rect {
+            x: 340,
+            y: 110,
+            width: 840,
+            height: 540,
+        };
+        assert_eq!(
+            tuple(resolve_glance_bounds(
+                &content,
+                Some(&glance_body),
+                false,
+                true
+            )),
+            tuple(Some(glance_body.clone()))
+        );
+        assert_eq!(
+            tuple(resolve_glance_bounds(
+                &content,
+                Some(&glance_body),
+                true,
+                true
+            )),
+            None
+        );
+        let fallback_glance = resolve_glance_bounds(&content, None, false, true).unwrap();
+        assert!(fallback_glance.y >= content.y + 38);
+    }
+
+    #[test]
+    fn focus_split_tab_updates_active_tab_and_ignores_agent_and_non_split_tabs() {
+        let mut core = Core::new(Model::default(), PathBuf::new());
+        let a = core.model.state.active_tab.clone().unwrap();
+        let b = core.model.new_tab("https://b.example", "home", false);
+        let c = core.model.new_tab("https://c.example", "home", false);
+        let agent = core
+            .model
+            .new_tab("https://agent.example", crate::model::AGENTS, true);
+        core.model
+            .command(&json!({"cmd":"split.open","tabIds":[a,b],"layout":"row"}))
+            .unwrap();
+        assert_eq!(core.model.state.active_tab.as_deref(), Some(a.as_str()));
+        assert!(!core.focus_split_tab(&c));
+        assert!(!core.focus_split_tab(&agent));
+        assert!(!core.focus_split_tab(&a));
+        assert!(core.focus_split_tab(&b));
+        assert_eq!(core.model.state.active_tab.as_deref(), Some(b.as_str()));
+        assert!(core.model.state.split.is_some());
+        assert!(!core.focus_split_tab(&b));
+    }
+
+    #[test]
+    fn page_signals_retain_dirty_forms_and_hooks_cover_web_audio_and_detached_media() {
+        assert!(!PAGE_HOOKS.contains("'submit'"));
+        assert!(PAGE_HOOKS.contains("HTMLMediaElement.prototype.play"));
+        assert!(PAGE_HOOKS.contains("AudioContext"));
+        assert!(PAGE_HOOKS.contains("webkitAudioContext"));
+        assert!(PAGE_HOOKS.contains("statechange"));
+
+        let mut core = Core::new(Model::default(), PathBuf::new());
+        let tab = core.model.new_tab("https://form.example", "home", false);
+        core.set_page_signal(10, "f1".into(), "internal.form", &tab, true)
+            .unwrap();
+        core.set_page_signal(10, "f2".into(), "internal.form", &tab, true)
+            .unwrap();
+        assert!(core.model.unsaved.contains(&tab));
+
+        core.set_page_signal(10, "f1".into(), "internal.form", &tab, false)
+            .unwrap();
+        assert!(core.model.unsaved.contains(&tab));
+
+        core.clear_frame_signals(&tab, 10, None);
+        assert!(!core.model.unsaved.contains(&tab));
+
+        core.set_page_signal(10, "f1".into(), "internal.audible", &tab, true)
+            .unwrap();
+        assert!(core.model.tab(&tab).unwrap().audible);
+        core.clear_frame_signals(&tab, 10, Some("f1"));
+        assert!(!core.model.tab(&tab).unwrap().audible);
+    }
+
+    #[test]
+    fn graceful_close_defers_removal_and_orders_window_close_tabs() {
+        let mut core = Core::new(Model::default(), PathBuf::new());
+        let active = core.model.state.active_tab.clone().unwrap();
+        let dirty = core.model.new_tab("https://dirty.example", "home", false);
+        let plain = core.model.new_tab("https://plain.example", "home", false);
+        let discarded = core.model.new_tab("https://sleep.example", "home", false);
+        let placeholder = core.model.new_tab("https://ph.example", "home", false);
+        let agent = core
+            .model
+            .new_tab("https://agent.example", crate::model::AGENTS, true);
+
+        core.model.unsaved.insert(dirty.clone());
+        core.sleeping_placeholders.insert(placeholder.clone());
+        for (id, browser_id) in [
+            (&active, 1),
+            (&dirty, 2),
+            (&plain, 3),
+            (&placeholder, 4),
+            (&agent, 5),
+        ] {
+            let EnsureAction::Create(gen) = core.lifecycle.begin_ensure(id, "https://x.example")
+            else {
+                panic!("expected create");
+            };
+            assert_eq!(
+                core.lifecycle
+                    .on_after_created(id, gen, browser_id, false, true),
+                CreatedAction::Attach { pending_url: None }
+            );
+        }
+
+        assert_eq!(
+            core.ordered_window_close_tabs(),
+            vec![dirty.clone(), active.clone(), plain.clone()]
+        );
+
+        assert_eq!(
+            core.command(&json!({"cmd":"tab.close","id":discarded})),
+            Err("window not ready".into())
+        );
+        assert!(core.model.tab(&discarded).is_none());
+
+        core.pending_tab_closes.insert(dirty.clone());
+        assert!(core.model.tab(&dirty).is_some());
+        core.confirm_browser_close(&dirty, 2);
+        assert!(!core.pending_tab_closes.contains(&dirty));
+        assert!(core.confirmed_tab_closes.contains(&2));
+        assert!(core.lifecycle.is_closing_browser(2));
+
+        core.pending_tab_closes.insert(plain.clone());
+        core.close_content(&plain);
+        assert!(!core.pending_tab_closes.contains(&plain));
+        core.confirm_browser_close(&plain, 3);
+        assert!(!core.confirmed_tab_closes.contains(&3));
+    }
+
+    #[test]
+    fn agent_wake_resumes_frozen_tabs_and_preserves_lifecycle_on_ensure() {
+        struct MockHost {
+            model: Model,
+            calls: Vec<(String, String)>,
+        }
+        impl SleepHost for MockHost {
+            fn model(&self) -> &Model {
+                &self.model
+            }
+            fn model_mut(&mut self) -> &mut Model {
+                &mut self.model
+            }
+            fn set_hidden(&mut self, id: &str, hidden: bool) -> Result<(), String> {
+                self.calls.push((id.into(), format!("hidden:{hidden}")));
+                Ok(())
+            }
+            fn lifecycle(&mut self, id: &str, state: &str) -> Result<(), String> {
+                self.calls.push((id.into(), format!("lifecycle:{state}")));
+                Ok(())
+            }
+            fn close_browser(&mut self, id: &str) -> Result<(), String> {
+                self.calls.push((id.into(), "close".into()));
+                Ok(())
+            }
+            fn create_browser(&mut self, id: &str) -> Result<(), String> {
+                self.calls.push((id.into(), "create".into()));
+                Ok(())
+            }
+        }
+
+        let mut model = Model::default();
+        let frozen = model.new_tab("https://frozen.example", "home", false);
+        model.tab_mut(&frozen).unwrap().sleep = SleepState::Frozen;
+        let discarded = model.new_tab("https://discarded.example", "home", false);
+        let live = model.state.active_tab.clone().unwrap();
+        let mut host = MockHost {
+            model,
+            calls: Vec::new(),
+        };
+
+        wake_for_agent(&mut host, &frozen).unwrap();
+        assert_eq!(host.model.tab(&frozen).unwrap().sleep, SleepState::Live);
+        assert_eq!(
+            host.calls,
+            vec![
+                (frozen.clone(), "lifecycle:active".into()),
+                (frozen.clone(), "hidden:false".into()),
+            ]
+        );
+        host.calls.clear();
+
+        wake_for_agent(&mut host, &discarded).unwrap();
+        assert_eq!(host.model.tab(&discarded).unwrap().sleep, SleepState::Live);
+        assert_eq!(
+            host.calls,
+            vec![
+                (discarded.clone(), "create".into()),
+                (discarded.clone(), "hidden:false".into()),
+            ]
+        );
+        host.calls.clear();
+
+        wake_for_agent(&mut host, &live).unwrap();
+        assert_eq!(host.calls, vec![(live, "create".into())]);
+    }
+
+    #[test]
+    fn taskmgr_subscribers_stop_sampling_when_last_subscriber_leaves() {
+        let mut core = Core::new(Model::default(), PathBuf::new());
+        assert!(core.taskmgr_subscribers.is_empty());
+        assert_eq!(core.taskmgr_generation, 0);
+
+        core.set_taskmgr_subscription((10, "f1".into()), true);
+        assert_eq!(core.taskmgr_subscribers.len(), 1);
+        assert_eq!(core.taskmgr_generation, 1);
+
+        core.set_taskmgr_subscription((20, "f2".into()), true);
+        assert_eq!(core.taskmgr_subscribers.len(), 2);
+        assert_eq!(core.taskmgr_generation, 1);
+
+        core.clear_taskmgr_subscribers(10, None);
+        assert_eq!(core.taskmgr_subscribers.len(), 1);
+        assert_eq!(core.taskmgr_generation, 1);
+
+        core.clear_taskmgr_subscribers(20, Some("other"));
+        assert_eq!(core.taskmgr_subscribers.len(), 1);
+        assert_eq!(core.taskmgr_generation, 1);
+
+        core.clear_taskmgr_subscribers(20, Some("f2"));
+        assert!(core.taskmgr_subscribers.is_empty());
+        assert_eq!(core.taskmgr_generation, 2);
+    }
+
+    #[test]
+    fn view_visibility_cooperates_with_overlays_glance_split_and_window_coverage() {
+        let mut core = Core::new(Model::default(), PathBuf::new());
+        let a = core.model.state.active_tab.clone().unwrap();
+        let b = core.model.new_tab("https://b.example", "home", false);
+        let bg = core.model.new_tab("https://bg.example", "home", false);
+        let agent = core
+            .model
+            .new_tab("https://agent.example", crate::model::AGENTS, true);
+
+        assert_eq!(core.view_visibility("ui", false), (false, true));
+        assert_eq!(core.view_visibility(&a, false), (false, true));
+        assert_eq!(core.view_visibility(&bg, false), (true, false));
+        assert_eq!(core.view_visibility(&bg, true), (false, false));
+        assert_eq!(core.view_visibility(&agent, false), (false, false));
+
+        core.overlay_open = true;
+        assert_eq!(core.view_visibility("ui", false), (false, true));
+        assert_eq!(core.view_visibility(&a, false), (false, false));
+        assert_eq!(core.view_visibility(&a, true), (false, false));
+        core.overlay_open = false;
+
+        core.model
+            .command(&json!({"cmd":"glance.open","url":"https://g.example"}))
+            .unwrap();
+        assert_eq!(core.view_visibility(&a, false), (false, false));
+        assert_eq!(core.view_visibility(&a, true), (false, false));
+        assert_eq!(core.view_visibility("glance", false), (false, true));
+
+        core.overlay_open = true;
+        assert_eq!(core.view_visibility("glance", false), (false, false));
+        assert_eq!(core.view_visibility("glance", true), (false, false));
+        core.overlay_open = false;
+
+        core.window_covered = true;
+        assert_eq!(core.view_visibility("ui", false), (true, false));
+        assert_eq!(core.view_visibility("glance", false), (true, false));
+        assert_eq!(core.view_visibility("glance", true), (false, true));
+        assert_eq!(core.view_visibility(&a, false), (true, false));
+        assert_eq!(core.view_visibility(&a, true), (false, false));
+        core.window_covered = false;
+
+        core.model.command(&json!({"cmd":"glance.close"})).unwrap();
+        core.model
+            .command(&json!({"cmd":"split.open","tabIds":[a,b],"layout":"row"}))
+            .unwrap();
+        assert_eq!(core.view_visibility(&a, false), (false, true));
+        assert_eq!(core.view_visibility(&b, false), (false, true));
+        assert_eq!(core.view_visibility(&bg, false), (true, false));
+    }
+
+    #[test]
+    fn window_close_timeout_respects_dialogs_and_skips_frozen_tabs() {
+        let dir = std::env::temp_dir().join(format!(
+            "inertial-window-close-test-{}",
+            crate::model::now_ms()
+        ));
+        let mut core = Core::new(Model::default(), dir.clone());
+        let active = core.model.state.active_tab.clone().unwrap();
+        let frozen = core.model.new_tab("https://frozen.example", "home", false);
+        core.model.tab_mut(&frozen).unwrap().sleep = SleepState::Frozen;
+        for (id, browser_id) in [(&active, 1), (&frozen, 2)] {
+            let EnsureAction::Create(gen) = core.lifecycle.begin_ensure(id, "https://x.example")
+            else {
+                panic!("expected create");
+            };
+            assert_eq!(
+                core.lifecycle
+                    .on_after_created(id, gen, browser_id, false, true),
+                CreatedAction::Attach { pending_url: None }
+            );
+        }
+        assert_eq!(core.ordered_window_close_tabs(), vec![active.clone()]);
+
+        core.window_close_pending = true;
+        core.window_close_current = Some(1);
+        core.window_close_generation = 1;
+        core.mark_window_close_dialog(1);
+        assert!(core.window_close_dialog_open);
+        core.timeout_window_close(1);
+        assert!(core.window_close_pending);
+        assert!(!core.closing);
+
+        assert!(core.on_window_close_confirmed(1));
+        assert!(!core.on_window_close_confirmed(1));
+        assert!(!core.window_close_dialog_open);
+        assert_eq!(core.window_close_generation, 2);
+
+        core.timeout_window_close(1);
+        assert!(core.window_close_pending);
+        core.timeout_window_close(2);
+        assert!(!core.window_close_pending);
+        assert!(core.closing);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

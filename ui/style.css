@@ -942,7 +942,7 @@ body.compact .sidebar-resizer {
 
 .split-layer.layout-grid {
   display: grid;
-  gap: 0;
+  gap: var(--divider-size);
 }
 
 .split-pane {

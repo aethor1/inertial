@@ -593,6 +593,15 @@ impl Model {
         if !self.state.workspaces.iter().any(|w| w.id == tab.workspace) {
             tab.workspace = self.state.active_workspace.clone();
         }
+        if tab.folder.as_ref().is_some_and(|folder| {
+            !self
+                .state
+                .folders
+                .iter()
+                .any(|f| &f.id == folder && f.workspace == tab.workspace)
+        }) {
+            tab.folder = None;
+        }
         tab.sleep = SleepState::Live;
         tab.loading = false;
         tab.audible = false;
@@ -1274,5 +1283,69 @@ mod tests {
             .collect();
         assert_eq!(live, vec![active.as_str()]);
         assert_eq!(model.tab(&initial).unwrap().sleep, SleepState::Discarded);
+    }
+
+    #[test]
+    fn reopen_clears_deleted_or_foreign_folder_and_saves_valid_session() {
+        let dir = std::env::temp_dir().join(id("inertial-reopen-folder-test"));
+        let mut model = Model::default();
+        model
+            .command(&json!({"cmd":"folder.create","name":"Work","workspace":"home"}))
+            .unwrap();
+        let folder_id = model.state.folders[0].id.clone();
+        let tab_id = model.new_tab("https://example.com", "home", false);
+        model
+            .command(&json!({"cmd":"tab.move","id":tab_id,"index":1,"folder":folder_id}))
+            .unwrap();
+        assert_eq!(
+            model.tab(&tab_id).unwrap().folder.as_deref(),
+            Some(folder_id.as_str())
+        );
+        model.close_tab(&tab_id).unwrap();
+        model
+            .command(&json!({"cmd":"folder.delete","id":folder_id}))
+            .unwrap();
+        model.reopen().unwrap();
+        assert_eq!(model.tab(&tab_id).unwrap().folder, None);
+        assert!(valid_state(&model.state));
+        model.save(&dir).unwrap();
+        let loaded = Model::load(&dir);
+        assert!(loaded.tab(&tab_id).is_some());
+        assert_eq!(loaded.tab(&tab_id).unwrap().folder, None);
+        assert!(!fs::read_dir(&dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("session.json.corrupt-")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tab_move_indexes_after_removing_dragged_tab() {
+        let mut model = Model::default();
+        let a = model.state.active_tab.clone().unwrap();
+        let b = model.new_tab("https://b.example", "home", false);
+        let c = model.new_tab("https://c.example", "home", false);
+        let order = |m: &Model| {
+            m.state
+                .tabs
+                .iter()
+                .filter(|t| t.workspace == "home")
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&model), vec![a.clone(), b.clone(), c.clone()]);
+        model
+            .command(&json!({"cmd":"tab.move","id":a,"index":0}))
+            .unwrap();
+        assert_eq!(order(&model), vec![a.clone(), b.clone(), c.clone()]);
+        model
+            .command(&json!({"cmd":"tab.move","id":a,"index":1}))
+            .unwrap();
+        assert_eq!(order(&model), vec![b.clone(), a.clone(), c.clone()]);
+        model
+            .command(&json!({"cmd":"tab.move","id":c,"index":1}))
+            .unwrap();
+        assert_eq!(order(&model), vec![b, c, a]);
     }
 }
