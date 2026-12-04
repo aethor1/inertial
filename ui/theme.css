@@ -1,0 +1,61 @@
+:root {
+  --space-deep: #060a1c;
+  --space-navy: #0b1233;
+  --space-navy-2: #111a44;
+  --space-navy-3: #182356;
+  --ws-a: #5b4bd6;
+  --ws-b: #1f8fb8;
+  --ws-c: #b14fc7;
+  --nebula-strength: 0.32;
+
+  --surface-1: rgba(255, 255, 255, 0.045);
+  --surface-2: rgba(255, 255, 255, 0.075);
+  --surface-3: rgba(255, 255, 255, 0.11);
+  --surface-solid: #0f1840;
+  --surface-pop: rgba(14, 21, 56, 0.96);
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.16);
+
+  --ink: #eef1ff;
+  --ink-muted: #a7b0d8;
+  --ink-faint: #6f79a6;
+  --ink-on-accent: #0a0f2a;
+
+  --card-gap: 8px;
+  --card-radius: 10px;
+  --sliver-height: 10px;
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+
+  --shadow-pop: 0 18px 48px rgba(2, 4, 18, 0.55), 0 2px 8px rgba(2, 4, 18, 0.4);
+  --shadow-card: 0 6px 24px rgba(2, 4, 18, 0.45);
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.5, 0, 0.75, 0);
+  --dur-1: 120ms;
+  --dur-2: 180ms;
+  --dur-3: 260ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-1: 0ms;
+    --dur-2: 0ms;
+    --dur-3: 0ms;
+  }
+}
+
+.space-backdrop {
+  background-color: var(--space-navy);
+  background-image:
+    url("./assets/stars-a.svg"),
+    url("./assets/stars-b.svg"),
+    radial-gradient(120% 80% at 0% 0%, color-mix(in srgb, var(--ws-a) calc(var(--nebula-strength) * 100%), transparent), transparent 62%),
+    radial-gradient(90% 70% at 100% 100%, color-mix(in srgb, var(--ws-b) calc(var(--nebula-strength) * 80%), transparent), transparent 60%),
+    radial-gradient(70% 60% at 85% 10%, color-mix(in srgb, var(--ws-c) calc(var(--nebula-strength) * 50%), transparent), transparent 65%),
+    linear-gradient(165deg, var(--space-navy), var(--space-deep));
+  background-repeat: repeat, repeat, no-repeat, no-repeat, no-repeat, no-repeat;
+  background-position: 0 0, 211px 137px, 0 0, 0 0, 0 0, 0 0;
+}
