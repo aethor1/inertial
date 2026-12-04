@@ -15,9 +15,7 @@ foreach ($kind in 'active', 'decoy') {
     }
     $version = if ($kind -eq 'active') { '158.0.6' } else { '157.0.4' }
     @{ name = "cef_binary_$version+g123+chromium-158_windows64_minimal.tar.bz2" } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runtime 'archive.json')
-    Set-Content -LiteralPath (Join-Path $fixture "target/debug/build/cef-dll-sys-$kind/output") -Value "cargo::metadata=CEF_DIR=$runtime"
 }
-(Get-Item -LiteralPath (Join-Path $fixture 'target/debug/build/cef-dll-sys-decoy/output')).LastWriteTimeUtc = [datetime]::UtcNow.AddHours(1)
 $cefId = 'registry+https://github.com/rust-lang/crates.io-index#cef-dll-sys@158.0.0+158.0.6'
 $metadataJson = @{
     target_directory = (Join-Path $fixture 'target')
@@ -27,7 +25,7 @@ $metadataJson = @{
         @{ name = 'cef-dll-sys'; id = $cefId; version = '158.0.0+158.0.6' }
     )
 } | ConvertTo-Json -Depth 10 -Compress
-$buildJson = @{ reason = 'build-script-executed'; package_id = $cefId; out_dir = (Join-Path $fixture 'target/debug/build/cef-dll-sys-active/out') } | ConvertTo-Json -Compress
+$buildJson = @{ reason = 'build-script-executed'; package_id = $cefId; linked_paths = @('', "native=$(Join-Path $fixture 'target/debug/build/cef-dll-sys-active/out')", "native=$(Join-Path $fixture 'cef/active')"); out_dir = (Join-Path $fixture 'target/debug/build/cef-dll-sys-active/out') } | ConvertTo-Json -Compress
 function cl.exe {}
 function cargo {
     $global:LASTEXITCODE = 0
@@ -54,6 +52,6 @@ Set-Content -LiteralPath (Join-Path $fixture 'target/debug/inertial-browser.exe'
 Expect-Failure { & $scriptPath -CargoProfile debug -SkipBuild } 'does not match dependency version'
 Remove-Item -LiteralPath (Join-Path $fixture 'target/debug/inertial-browser.exe.cef.json')
 Expect-Failure { & $scriptPath -CargoProfile debug -SkipBuild } 'No verified CEF receipt'
-$buildJson = @{ reason = 'build-script-executed'; package_id = 'wrong'; out_dir = (Join-Path $fixture 'target/debug/build/cef-dll-sys-decoy/out') } | ConvertTo-Json -Compress
+$buildJson = @{ reason = 'build-script-executed'; package_id = 'wrong'; linked_paths = @("native=$(Join-Path $fixture 'cef/decoy')"); out_dir = (Join-Path $fixture 'target/debug/build/cef-dll-sys-decoy/out') } | ConvertTo-Json -Compress
 Expect-Failure { & $scriptPath -CargoProfile debug } 'active cef-dll-sys build output'
 Write-Output 'PASS: active output, cached receipt, changed binary, wrong version, missing receipt, wrong build output'

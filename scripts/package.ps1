@@ -63,10 +63,10 @@ try {
         $cefBuild = @($buildMessages |
             Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -eq $cefPkg.id })
         if ($cefBuild.Count -ne 1) { throw 'Could not identify the active cef-dll-sys build output' }
-        $output = Join-Path (Split-Path -Parent $cefBuild[0].out_dir) 'output'
-        $cefLine = Get-Content -LiteralPath $output | Where-Object { $_ -like 'cargo::metadata=CEF_DIR=*' } | Select-Object -Last 1
-        if (-not $cefLine) { throw "No CEF_DIR metadata in $output" }
-        $cefDir = $cefLine.Substring('cargo::metadata=CEF_DIR='.Length)
+        $cefDir = @($cefBuild[0].linked_paths |
+            ForEach-Object { $_ -replace '^[a-z]+=', '' } |
+            Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'archive.json') -PathType Leaf) }) | Select-Object -First 1
+        if (-not $cefDir) { throw 'No CEF runtime directory in the cef-dll-sys build output' }
     }
     $archive = Get-Content -Raw -LiteralPath (Join-Path $cefDir 'archive.json') | ConvertFrom-Json
     if ($archive.name -notmatch ('^cef_binary_' + [regex]::Escape($cefVersion) + '(\+|_|$)')) { throw "CEF runtime does not match dependency version $cefVersion" }
