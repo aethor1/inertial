@@ -17,8 +17,8 @@
   --line-strong: rgba(255, 255, 255, 0.16);
 
   --ink: #eef1ff;
-  --ink-muted: #a7b0d8;
-  --ink-faint: #6f79a6;
+  --ink-muted: #b2bce2;
+  --ink-faint: #939ec9;
   --ink-on-accent: #0a0f2a;
 
   --card-gap: 8px;
@@ -45,6 +45,12 @@
     --dur-2: 0ms;
     --dur-3: 0ms;
   }
+}
+
+body.battery-saver {
+  --dur-1: 0ms;
+  --dur-2: 0ms;
+  --dur-3: 0ms;
 }
 
 .space-backdrop {

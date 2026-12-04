@@ -77,7 +77,7 @@ function onMenuKeydown(ev) {
     return;
   }
   if (ev.key === "Tab") {
-    closeMenu(false);
+    closeMenu(true);
     return;
   }
   const focused = document.activeElement;
@@ -221,7 +221,7 @@ function buildPanel(items, isSubmenu = false) {
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         const fn = item.action;
-        closeMenu(false);
+        closeMenu(true);
         if (fn) fn();
       });
     }

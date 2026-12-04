@@ -28,7 +28,7 @@
   --font-size-lg: 15px;
   --bg: var(--space-navy);
   --bg-elevated: var(--surface-pop);
-  --sidebar-bg: linear-gradient(180deg, rgba(6, 10, 30, 0.5), rgba(6, 10, 30, 0.62));
+  --sidebar-bg: linear-gradient(180deg, rgba(6, 10, 30, 0.6), rgba(6, 10, 30, 0.7));
   --sidebar-overlay-bg: rgba(10, 16, 44, 0.9);
   --toolbar-bg: rgba(10, 16, 44, 0.72);
   --surface: var(--surface-1);
@@ -632,7 +632,7 @@ body.window-blurred .sidebar-view-controls {
 }
 
 .tab-item.sleep-discarded {
-  opacity: 0.6;
+  opacity: 0.68;
 }
 
 .tab-item.dragging {
@@ -1458,6 +1458,11 @@ body.window-blurred .sidebar-view-controls {
   color: var(--fg);
 }
 
+.field-input::placeholder {
+  color: var(--ink-faint);
+  opacity: 1;
+}
+
 .field-select option {
   background: var(--bg);
   color: var(--fg);
@@ -1638,12 +1643,31 @@ body.battery-saver *::after {
   animation: none !important;
 }
 
+body.battery-saver .url-bar:active,
+body.battery-saver .essential-tile:hover,
+body.battery-saver .essential-tile:active,
+body.battery-saver .new-tab-btn:active,
+body.battery-saver .ws-dot:active,
+body.battery-saver .icon-btn:active:not(:disabled) {
+  transform: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  :root,
   *,
   *::before,
   *::after {
     --dur: 0ms;
     transition: none !important;
     animation: none !important;
+  }
+
+  .url-bar:active,
+  .essential-tile:hover,
+  .essential-tile:active,
+  .new-tab-btn:active,
+  .ws-dot:active,
+  .icon-btn:active:not(:disabled) {
+    transform: none;
   }
 }
