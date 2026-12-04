@@ -174,7 +174,8 @@ impl BrowserSideHandler for Bridge {
         let url = frame
             .map(|f| CefString::from(&f.url()).to_string())
             .unwrap_or_default();
-        let trusted = scheme::is_trusted_url(&url);
+        let kind = scheme::page_kind(&url);
+        let trusted = kind.is_some();
         let alt = value["cmd"] == "internal.altclick";
         let page = alt || value["cmd"] == "internal.audible" || value["cmd"] == "internal.form";
         if !trusted && !page {
@@ -201,7 +202,7 @@ impl BrowserSideHandler for Bridge {
             if !bridge_allowed(
                 value["cmd"].as_str().unwrap_or(""),
                 ui,
-                trusted,
+                kind.as_deref(),
                 main,
                 content.is_some(),
             ) {
@@ -309,7 +310,8 @@ fn opener_url(browser: Option<&Browser>) -> String {
         .unwrap_or_default()
 }
 
-fn bridge_allowed(cmd: &str, ui: bool, trusted: bool, main: bool, content: bool) -> bool {
+fn bridge_allowed(cmd: &str, ui: bool, page: Option<&str>, main: bool, content: bool) -> bool {
+    let trusted = page.is_some();
     if matches!(
         cmd,
         "internal.altclick" | "internal.audible" | "internal.form"
@@ -339,7 +341,9 @@ fn bridge_allowed(cmd: &str, ui: bool, trusted: bool, main: bool, content: bool)
         | "extensions.loadUnpacked"
         | "extensions.import"
         | "agent.status"
-        | "agent.toggle" => trusted && (ui || content),
+        | "agent.toggle" => {
+            trusted && (ui || (content && page.is_some_and(|page| scheme::page_allows(page, cmd))))
+        }
         _ => ui && trusted,
     }
 }
@@ -795,7 +799,9 @@ impl Core {
             for entry in self.content.values() {
                 if let Some(frame) = entry.browser.main_frame() {
                     let url = CefString::from(&frame.url()).to_string();
-                    if scheme::is_trusted_url(&url) {
+                    if scheme::page_kind(&url)
+                        .is_some_and(|page| scheme::page_receives(&page, event))
+                    {
                         frames.push(frame);
                     }
                 }
@@ -4204,20 +4210,118 @@ mod tests {
     }
     #[test]
     fn bridge_restricts_internal_commands_to_their_browser_and_frame() {
-        assert!(bridge_allowed("internal.painted", true, true, true, false));
-        assert!(!bridge_allowed("internal.painted", false, true, true, true));
-        assert!(bridge_allowed("internal.form", false, false, false, true));
-        assert!(!bridge_allowed("internal.form", true, true, false, false));
-        assert!(bridge_allowed("internal.form", false, false, true, true));
-        assert!(!bridge_allowed("internal.form", false, false, true, false));
-        assert!(bridge_allowed("taskmgr.kill", false, true, true, true));
-        assert!(!bridge_allowed("taskmgr.kill", false, false, true, true));
-        assert!(!bridge_allowed("tab.close", true, true, false, false));
-        assert!(bridge_allowed("ui.layout", true, true, true, false));
-        assert!(!bridge_allowed("ui.layout", false, true, true, true));
-        assert!(!bridge_allowed("glance.open", false, true, true, true));
-        assert!(!bridge_allowed("settings.set", false, true, true, true));
-        assert!(!bridge_allowed("tab.close", false, true, true, true));
+        assert!(bridge_allowed(
+            "internal.painted",
+            true,
+            Some("ui"),
+            true,
+            false
+        ));
+        assert!(!bridge_allowed(
+            "internal.painted",
+            false,
+            Some("taskmanager"),
+            true,
+            true
+        ));
+        assert!(bridge_allowed("internal.form", false, None, false, true));
+        assert!(!bridge_allowed(
+            "internal.form",
+            true,
+            Some("ui"),
+            false,
+            false
+        ));
+        assert!(bridge_allowed("internal.form", false, None, true, true));
+        assert!(!bridge_allowed("internal.form", false, None, true, false));
+        assert!(bridge_allowed(
+            "taskmgr.kill",
+            false,
+            Some("taskmanager"),
+            true,
+            true
+        ));
+        assert!(!bridge_allowed("taskmgr.kill", false, None, true, true));
+        assert!(!bridge_allowed("tab.close", true, Some("ui"), false, false));
+        assert!(bridge_allowed("ui.layout", true, Some("ui"), true, false));
+        assert!(!bridge_allowed(
+            "ui.layout",
+            false,
+            Some("taskmanager"),
+            true,
+            true
+        ));
+        assert!(!bridge_allowed(
+            "glance.open",
+            false,
+            Some("taskmanager"),
+            true,
+            true
+        ));
+        assert!(!bridge_allowed(
+            "settings.set",
+            false,
+            Some("taskmanager"),
+            true,
+            true
+        ));
+        assert!(!bridge_allowed(
+            "tab.close",
+            false,
+            Some("taskmanager"),
+            true,
+            true
+        ));
+        assert!(!bridge_allowed(
+            "taskmgr.kill",
+            false,
+            Some("newtab"),
+            true,
+            true
+        ));
+        assert!(!bridge_allowed(
+            "extensions.loadUnpacked",
+            false,
+            Some("sleeping"),
+            true,
+            true
+        ));
+        assert!(bridge_allowed(
+            "extensions.loadUnpacked",
+            false,
+            Some("extensions"),
+            true,
+            true
+        ));
+        assert!(!bridge_allowed(
+            "agent.toggle",
+            false,
+            Some("error"),
+            true,
+            true
+        ));
+        assert!(bridge_allowed(
+            "agent.toggle",
+            false,
+            Some("agents"),
+            true,
+            true
+        ));
+        assert!(bridge_allowed("nav.go", false, Some("newtab"), true, true));
+        assert!(!bridge_allowed(
+            "nav.go",
+            false,
+            Some("sleeping"),
+            true,
+            true
+        ));
+        assert!(bridge_allowed(
+            "agent.toggle",
+            true,
+            Some("ui"),
+            true,
+            false
+        ));
         assert!(page_request_url_allowed("https://example.com", ""));
         assert!(!page_request_url_allowed("inertial://ui/index.html", ""));
         assert!(!page_request_url_allowed("  INERTIAL://taskmanager", ""));

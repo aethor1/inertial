@@ -39,6 +39,53 @@ pub fn is_trusted_url(url: &str) -> bool {
     )
 }
 
+pub fn page_kind(url: &str) -> Option<String> {
+    if !is_trusted_url(url) {
+        return None;
+    }
+    let tail = &url["inertial://".len()..];
+    let raw = tail
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut segments = raw.split('/');
+    let host = segments.next().unwrap_or("");
+    let file = match host {
+        "ui" => match segments.next() {
+            Some("pages") => segments.next().unwrap_or(""),
+            _ => return Some("ui".into()),
+        },
+        "pages" => segments.next().unwrap_or(""),
+        _ => return Some(host.into()),
+    };
+    Some(file.strip_suffix(".html").unwrap_or("").into())
+}
+
+pub fn page_allows(page: &str, cmd: &str) -> bool {
+    match page {
+        "taskmanager" => matches!(
+            cmd,
+            "taskmgr.subscribe" | "taskmgr.kill" | "tab.sleep" | "tab.wake" | "mods.list"
+        ),
+        "newtab" => matches!(cmd, "tab.new" | "tab.activate" | "nav.go"),
+        "sleeping" => cmd == "tab.wake",
+        "error" => matches!(cmd, "nav.go" | "nav.reload" | "nav.back" | "nav.forward"),
+        "agents" => matches!(cmd, "agent.status" | "agent.toggle"),
+        "extensions" => cmd.starts_with("extensions."),
+        _ => false,
+    }
+}
+
+pub fn page_receives(page: &str, event: &str) -> bool {
+    match event {
+        "taskmgr" => page == "taskmanager",
+        "extensions" => page == "extensions",
+        "agent" => page == "agents",
+        _ => true,
+    }
+}
+
 pub fn is_shell_url(url: &str) -> bool {
     let trimmed = url.trim_start();
     let Some(tail) = trimmed
@@ -101,6 +148,22 @@ fn decode_path(raw: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+fn page_candidates(rest: &str) -> Vec<String> {
+    let mut candidates = vec![format!("pages/{rest}")];
+    if !is_html(rest) {
+        candidates.push(rest.to_owned());
+    }
+    candidates
+}
+
+fn is_html(rest: &str) -> bool {
+    decode_path(rest).is_none_or(|path| {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+    })
+}
+
 fn resource(url: &str) -> (Vec<u8>, String, i32) {
     let Some(tail) = url.strip_prefix("inertial://") else {
         return (Vec::new(), "text/plain".into(), 400);
@@ -116,23 +179,29 @@ fn resource(url: &str) -> (Vec<u8>, String, i32) {
         } else {
             rest.to_owned()
         }],
-        "taskmanager" => vec![if rest.is_empty() {
-            "taskmanager.html".into()
-        } else {
-            rest.to_owned()
-        }],
+        "taskmanager" => {
+            if rest.is_empty() {
+                vec!["taskmanager.html".into()]
+            } else if is_html(rest)
+                && decode_path(rest).is_none_or(|p| p != Path::new("taskmanager.html"))
+            {
+                return (b"Not found".to_vec(), "text/plain".into(), 404);
+            } else {
+                vec![rest.to_owned()]
+            }
+        }
         "newtab" | "extensions" | "agents" | "sleeping" | "error" => {
             if rest.is_empty() {
                 vec![format!("pages/{}.html", host.to_ascii_lowercase())]
             } else {
-                vec![format!("pages/{rest}"), rest.to_owned()]
+                page_candidates(rest)
             }
         }
         "pages" => {
             if rest.is_empty() {
                 return (b"Not found".to_vec(), "text/plain".into(), 404);
             }
-            vec![format!("pages/{rest}"), rest.to_owned()]
+            page_candidates(rest)
         }
         _ => return (b"Not found".to_vec(), "text/plain".into(), 404),
     };
@@ -242,6 +311,53 @@ mod tests {
     fn malformed_percent_sequences_do_not_panic() {
         assert_eq!(super::resource("inertial://ui/%aé.js").2, 404);
         assert_eq!(super::resource("inertial://ui/é%.js").2, 404);
+    }
+
+    #[test]
+    fn content_hosts_never_serve_the_shell() {
+        for url in [
+            "inertial://newtab/index.html",
+            "inertial://pages/index.html",
+            "inertial://sleeping/INDEX.HTML",
+            "inertial://error/%69ndex.html",
+            "inertial://taskmanager/index.html",
+            "inertial://agents/taskmanager.html",
+        ] {
+            assert_ne!(super::resource(url).2, 200, "{url}");
+        }
+        assert_eq!(
+            super::resource("inertial://taskmanager/taskmanager.html"),
+            super::resource("inertial://taskmanager")
+        );
+        assert_eq!(super::resource("inertial://newtab/newtab.html").2, 200);
+    }
+
+    #[test]
+    fn page_kinds_and_scopes() {
+        assert_eq!(
+            super::page_kind("inertial://ui/index.html").as_deref(),
+            Some("ui")
+        );
+        assert_eq!(
+            super::page_kind("inertial://ui/pages/agents.html?x").as_deref(),
+            Some("agents")
+        );
+        assert_eq!(
+            super::page_kind("inertial://pages/Newtab.html").as_deref(),
+            Some("newtab")
+        );
+        assert_eq!(super::page_kind("INERTIAL://sleeping?id=1"), None);
+        assert_eq!(
+            super::page_kind("inertial://sleeping?id=1").as_deref(),
+            Some("sleeping")
+        );
+        assert_eq!(super::page_kind("inertial://pages/").as_deref(), Some(""));
+        assert_eq!(super::page_kind("https://example.com"), None);
+        assert!(!super::page_allows("", "tab.wake"));
+        assert!(super::page_receives("taskmanager", "taskmgr"));
+        assert!(!super::page_receives("newtab", "taskmgr"));
+        assert!(!super::page_receives("sleeping", "agent"));
+        assert!(super::page_receives("sleeping", "state"));
     }
 
     #[test]
