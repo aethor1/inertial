@@ -1,7 +1,7 @@
 use crate::{
     agent, agent_scripts, extensions, launch,
     model::Model,
-    pages, platform, resources, scheme,
+    native_chrome, pages, platform, resources, scheme,
     sleep_hooks::{self, SleepHost},
     watchers::ModsWatcher,
 };
@@ -64,6 +64,13 @@ impl SaveDebounce {
         };
         due && self.pending.take().is_some()
     }
+}
+
+pub(crate) fn chrome_changed() {
+    later(0, |core| {
+        let _ = core.sync();
+        core.emit_window();
+    });
 }
 
 fn sampling_needed(sleep_enabled: bool, taskmgr: bool) -> bool {
@@ -391,6 +398,7 @@ struct Content {
     browser: Browser,
     registration: Option<Registration>,
     restore_scroll: Option<[f64; 2]>,
+    region: RefCell<Option<native_chrome::Region>>,
 }
 struct Pending {
     reply: AgentReply,
@@ -652,6 +660,9 @@ struct Core {
     page_signals: HashSet<(i32, String, String)>,
     rect: Rect,
     overlay_open: bool,
+    card_radius: i32,
+    card_gap: i32,
+    holes: Vec<(Rect, i32)>,
     split_rects: HashMap<String, Rect>,
     glance_rect: Option<Rect>,
     state_pending: bool,
@@ -742,6 +753,9 @@ impl Core {
                 height: 750,
             },
             overlay_open: false,
+            card_radius: 10,
+            card_gap: 8,
+            holes: Vec::new(),
             split_rects: HashMap::new(),
             glance_rect: None,
             state_pending: false,
@@ -780,6 +794,11 @@ impl Core {
             data
         );
         frame.execute_java_script(Some(&CefString::from(js.as_str())), None, 0);
+    }
+    fn emit_window(&self) {
+        if let Some(window) = &self.window {
+            self.emit("window", &json!({"maximized": window.is_maximized() != 0, "focused": window.is_active() != 0}));
+        }
     }
     fn emit(&self, event: &str, data: &Value) {
         let mut frames: Vec<_> = self
@@ -1292,7 +1311,11 @@ impl Core {
             .as_ref()
             .map(|s| s.ratios.clone())
             .unwrap_or_default();
-        let boxes = split_rects(&self.rect, visible.len(), layout, &ratios);
+        let boxes = native_chrome::gap_rects(
+            &self.rect,
+            split_rects(&self.rect, visible.len(), layout, &ratios),
+            self.card_gap,
+        );
         let scale = self
             .window
             .as_ref()
@@ -1317,7 +1340,7 @@ impl Core {
                 self.overlay_open,
                 glance_open,
             );
-            position(entry, bounds.as_ref(), scale);
+            position(entry, bounds.as_ref(), scale, self.card_radius, &self.holes);
         }
         if glance_open {
             self.ensure("glance")?;
@@ -1332,7 +1355,7 @@ impl Core {
                     self.overlay_open,
                     true,
                 );
-                position(entry, bounds.as_ref(), scale);
+                position(entry, bounds.as_ref(), scale, self.card_radius, &self.holes);
             }
         } else {
             self.close_content("glance");
@@ -1417,10 +1440,8 @@ impl Core {
         };
         let obscured = if id == "ui" {
             false
-        } else if id == "glance" {
-            self.overlay_open
         } else {
-            self.overlay_open || glance_open
+            id != "glance" && glance_open
         };
         let hidden = resources::hidden(
             visible,
@@ -1582,6 +1603,7 @@ impl Core {
         let before = self.model.state.active_tab.clone();
         match cmd {
             "internal.ready" => {
+                self.emit_window();
                 if !self.ready {
                     log_line(
                         &self.data,
@@ -1688,7 +1710,56 @@ impl Core {
             "agent.status" => {
                 return Ok(self.emit_agent_status());
             }
+            "window.minimize" | "window.toggleMaximize" | "window.close" => {
+                if let Some(window) = &self.window {
+                    match cmd {
+                        "window.minimize" => window.minimize(),
+                        "window.toggleMaximize" if window.is_maximized() != 0 => window.restore(),
+                        "window.toggleMaximize" => window.maximize(),
+                        _ => unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                window.window_handle().0.cast(),
+                                windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                                0,
+                                0,
+                            );
+                        },
+                    }
+                }
+                return Ok(json!({}));
+            }
             "ui.layout" => {
+                self.card_radius = number(value, "cardRadius", 10).clamp(0, 1000);
+                self.card_gap = number(value, "cardGap", 8).clamp(0, 1000);
+                self.holes = value["holes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(256)
+                    .filter_map(|h| {
+                        parse_rect(h).map(|r| (r, number(h, "radius", 0).clamp(0, 1000)))
+                    })
+                    .collect();
+                if let Some(window) = &self.window {
+                    let scale = window
+                        .display()
+                        .map(|d| d.device_scale_factor())
+                        .unwrap_or(1.0);
+                    native_chrome::layout(parse_rect(&value["maxButtonRect"]), scale);
+                    let regions: Vec<_> = value["dragRects"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(512)
+                        .filter_map(|r| {
+                            parse_rect(r).map(|bounds| DraggableRegion {
+                                bounds,
+                                draggable: i32::from(r["draggable"].as_bool().unwrap_or(true)),
+                            })
+                        })
+                        .collect();
+                    window.set_draggable_regions(Some(&regions));
+                }
                 if let Some(rect) = value.get("contentRect") {
                     self.rect = Rect {
                         x: number(rect, "x", 260),
@@ -3092,10 +3163,10 @@ fn resolve_pane_bounds(
     index: Option<usize>,
     fallback: &[Rect],
     reported: &HashMap<String, Rect>,
-    overlay_open: bool,
+    _overlay_open: bool,
     glance_open: bool,
 ) -> Option<Rect> {
-    if overlay_open || glance_open {
+    if glance_open {
         return None;
     }
     let index = index?;
@@ -3110,10 +3181,10 @@ fn resolve_pane_bounds(
 fn resolve_glance_bounds(
     content_rect: &Rect,
     reported: Option<&Rect>,
-    overlay_open: bool,
+    _overlay_open: bool,
     glance_open: bool,
 ) -> Option<Rect> {
-    if !glance_open || overlay_open {
+    if !glance_open {
         return None;
     }
     if let Some(rect) = reported {
@@ -3129,11 +3200,21 @@ fn resolve_glance_bounds(
     })
 }
 
-fn position(entry: &Content, bounds: Option<&Rect>, scale: f32) {
+fn position(
+    entry: &Content,
+    bounds: Option<&Rect>,
+    scale: f32,
+    radius: i32,
+    holes: &[(Rect, i32)],
+) {
     if let Some(host) = entry.browser.host() {
         unsafe {
             let window = host.window_handle().0.cast();
             if let Some(rect) = bounds {
+                let region = native_chrome::Region::new(rect, radius, holes, scale);
+                if entry.region.borrow().as_ref() != Some(&region) && region.apply(window) {
+                    *entry.region.borrow_mut() = Some(region);
+                }
                 SetWindowPos(
                     window,
                     HWND_TOP,
@@ -3364,6 +3445,7 @@ wrap_window_delegate! {
                 window.set_to_fill_layout();
                 let mut view = View::from(&self.ui);
                 window.add_child_view(Some(&mut view));
+                unsafe { native_chrome::install(window.window_handle().0.cast()); }
                 window.show();
                 let window = window.clone();
                 later(0, move |core| { log_line(&core.data, &format!("boot window {}", platform::process_age_ms())); core.window = Some(window); let _ = core.sync(); core.changed(); });
@@ -3373,6 +3455,7 @@ wrap_window_delegate! {
             if let Some(window) = window {
                 let bounds = window.bounds();
                 later(0, move |core| {
+                    core.emit_window();
                     if !core.ready { core.rect.width = (bounds.width - core.rect.x).max(1); core.rect.height = (bounds.height - core.rect.y).max(1); let _ = core.sync(); }
                 });
             }
@@ -3407,6 +3490,8 @@ wrap_window_delegate! {
             }
             self.ui.browser().and_then(|b| b.host()).map(|h| h.try_close_browser()).unwrap_or(1)
         }
+        fn is_frameless(&self, _window: Option<&mut Window>) -> i32 { 1 }
+        fn on_window_activation_changed(&self, _window: Option<&mut Window>, _active: i32) { later(0, |core| core.emit_window()); }
         fn can_resize(&self, _window: Option<&mut Window>) -> i32 { 1 }
         fn can_maximize(&self, _window: Option<&mut Window>) -> i32 { 1 }
         fn can_minimize(&self, _window: Option<&mut Window>) -> i32 { 1 }
@@ -3548,7 +3633,7 @@ wrap_life_span_handler! {
                         }
                         core.popups.retain(|_, (tab, _)| tab != &id);
                         let restore_scroll = core.model.tab(&id).map(|tab| tab.scroll).filter(|scroll| *scroll != [0.0; 2]);
-                        core.content.insert(id, Content { browser, registration: None, restore_scroll });
+                        core.content.insert(id, Content { browser, registration: None, restore_scroll, region: RefCell::new(None) });
                         let _ = core.sync();
                         core.changed();
                     }
@@ -4121,6 +4206,16 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_commands_are_shell_only() {
+        for cmd in ["window.minimize", "window.toggleMaximize", "window.close"] {
+            assert!(bridge_allowed(cmd, true, Some("ui"), true, false));
+            assert!(!bridge_allowed(cmd, false, Some("newtab"), true, true));
+            assert!(!bridge_allowed(cmd, false, None, true, true));
+            assert!(!bridge_allowed(cmd, true, Some("ui"), false, false));
+        }
+    }
 
     #[test]
     fn session_save_has_a_maximum_delay_under_continuous_changes() {
@@ -4778,7 +4873,7 @@ mod tests {
                 false,
                 false
             )),
-            tuple(Some(pane_a))
+            tuple(Some(pane_a.clone()))
         );
         assert_eq!(
             tuple(resolve_pane_bounds(
@@ -4800,7 +4895,7 @@ mod tests {
                 true,
                 false
             )),
-            None
+            tuple(Some(pane_a))
         );
         assert_eq!(
             tuple(resolve_pane_bounds(
@@ -4835,7 +4930,7 @@ mod tests {
                 true,
                 true
             )),
-            None
+            tuple(Some(glance_body.clone()))
         );
         let fallback_glance = resolve_glance_bounds(&content, None, false, true).unwrap();
         assert!(fallback_glance.y >= content.y + 38);
@@ -5062,8 +5157,8 @@ mod tests {
 
         core.overlay_open = true;
         assert_eq!(core.view_visibility("ui", false), (false, true));
-        assert_eq!(core.view_visibility(&a, false), (false, false));
-        assert_eq!(core.view_visibility(&a, true), (false, false));
+        assert_eq!(core.view_visibility(&a, false), (false, true));
+        assert_eq!(core.view_visibility(&a, true), (false, true));
         core.overlay_open = false;
 
         core.model
@@ -5074,8 +5169,8 @@ mod tests {
         assert_eq!(core.view_visibility("glance", false), (false, true));
 
         core.overlay_open = true;
-        assert_eq!(core.view_visibility("glance", false), (false, false));
-        assert_eq!(core.view_visibility("glance", true), (false, false));
+        assert_eq!(core.view_visibility("glance", false), (false, true));
+        assert_eq!(core.view_visibility("glance", true), (false, true));
         core.overlay_open = false;
 
         core.window_covered = true;

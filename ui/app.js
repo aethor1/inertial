@@ -26,6 +26,9 @@ let lastSplitRenderKey = "";
 let lastGlanceKey = "";
 let glanceReturnFocusEl = null;
 let peekHideTimer = 0;
+let peekEndTimer = 0;
+let compactPeekHole = false;
+const holeSources = new Map();
 let lastPower = { onBattery: false, batterySaver: false, percent: 100 };
 
 let wsThemeEl = null;
@@ -299,13 +302,11 @@ function applyMods(mods) {
   syncPanelsMods(modsList);
 }
 
-function clipRectLeft(r, minX) {
-  if (!r || r.width <= 0 || r.height <= 0) return null;
-  if (r.x >= minX) return r;
-  const shift = minX - r.x;
-  const width = r.width - shift;
-  if (width <= 0) return null;
-  return { x: minX, y: r.y, width, height: r.height };
+function layoutRect(node) {
+  if (!node || !node.getClientRects().length) return null;
+  const r = node.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
 }
 
 function flushLayout(force = false) {
@@ -313,79 +314,71 @@ function flushLayout(force = false) {
     cancelAnimationFrame(layoutRaf);
     layoutRaf = 0;
   }
-  const rect = el.content.getBoundingClientRect();
+  const contentRect = layoutRect(el.content);
+  if (!contentRect) return;
   const compact = Boolean(state?.compact);
-  const peeking = compact && document.body.classList.contains("sidebar-peek");
-  const minX = peeking ? Math.round(sidebarWidth + 16) : -Infinity;
-  let contentRect = {
-    x: Math.round(rect.x),
-    y: Math.round(rect.y),
-    width: Math.round(rect.width),
-    height: Math.round(rect.height)
-  };
-  if (peeking) {
-    const clipped = clipRectLeft(contentRect, minX);
-    if (clipped) contentRect = clipped;
+  const css = getComputedStyle(document.documentElement);
+  const cardRadius = parseFloat(css.getPropertyValue("--card-radius")) || 0;
+  const cardGap = parseFloat(css.getPropertyValue("--card-gap")) || 0;
+  const holes = [...holeSources.values()].flat();
+  if (compact && compactPeekHole) {
+    holes.push({ x: 0, y: 0, width: Math.ceil(el.sidebar.offsetLeft + el.sidebar.offsetWidth + cardGap), height: window.innerHeight, radius: 0 });
   }
-  const overlayRoot = document.getElementById("overlay-root");
-  const menuRoot = document.getElementById("menu-root");
-  const overlayOpen = Boolean(
-    (overlayRoot && !overlayRoot.hidden) ||
-    (menuRoot && !menuRoot.hidden)
-  );
+  for (const selector of ["#menu-root:not([hidden]) .menu-panel", "#overlay-root:not([hidden]) [role=dialog]"]) {
+    for (const node of document.querySelectorAll(selector)) {
+      const r = layoutRect(node);
+      if (r) holes.push({ ...r, radius: parseFloat(getComputedStyle(node).borderTopLeftRadius) || cardRadius });
+    }
+  }
   const splitRects = {};
   if (!el.splitLayer.hidden) {
     for (const pane of el.splitLayer.querySelectorAll(".split-pane[data-tab-id]")) {
-      const body = pane.querySelector(".split-pane-body");
-      if (!body) continue;
-      const b = body.getBoundingClientRect();
-      const raw = {
-        x: Math.round(b.x),
-        y: Math.round(b.y),
-        width: Math.round(b.width),
-        height: Math.round(b.height)
-      };
-      const finalRect = peeking ? clipRectLeft(raw, minX) : (raw.width > 0 && raw.height > 0 ? raw : null);
-      if (finalRect) {
-        splitRects[pane.dataset.tabId] = finalRect;
-      }
+      const r = layoutRect(pane.querySelector(".split-pane-body"));
+      if (r) splitRects[pane.dataset.tabId] = r;
     }
   }
-  let glanceRect = null;
-  if (!el.glanceLayer.hidden) {
-    const body = el.glanceLayer.querySelector(".glance-body");
-    if (body) {
-      const b = body.getBoundingClientRect();
-      const raw = {
-        x: Math.round(b.x),
-        y: Math.round(b.y),
-        width: Math.round(b.width),
-        height: Math.round(b.height)
-      };
-      if (raw.width > 0 && raw.height > 0) {
-        glanceRect = peeking ? clipRectLeft(raw, minX) : raw;
-      }
+  const glanceRect = el.glanceLayer.hidden ? null : layoutRect(el.glanceLayer.querySelector(".glance-body"));
+  const maxButtonRect = layoutRect(document.getElementById("btn-win-max"));
+  const dragRects = [];
+  for (const selector of [".drag-region", ".no-drag"]) {
+    for (const node of document.querySelectorAll(selector)) {
+      const r = layoutRect(node);
+      if (r) dragRects.push({ ...r, draggable: selector === ".drag-region" });
     }
   }
-  const key = JSON.stringify([
-    Math.round(sidebarWidth),
-    compact,
-    overlayOpen,
-    contentRect,
-    splitRects,
-    glanceRect
-  ]);
+  const overlayOpen = ["overlay-root", "menu-root"].some((id) => {
+    const node = document.getElementById(id);
+    return node && !node.hidden;
+  });
+  const message = { cmd: "ui.layout", sidebarWidth: Math.round(sidebarWidth), compact, overlayOpen, contentRect, splitRects, glanceRect, cardRadius, cardGap, holes, maxButtonRect, dragRects };
+  const key = JSON.stringify(message);
   if (!force && key === lastLayoutKey) return;
   lastLayoutKey = key;
-  send({
-    cmd: "ui.layout",
-    sidebarWidth: Math.round(sidebarWidth),
-    compact,
-    overlayOpen,
-    contentRect,
-    splitRects,
-    glanceRect
-  });
+  send(message);
+}
+
+window.addEventListener("inertial:holes", ({ detail }) => {
+  if (!detail || typeof detail.source !== "string" || !Array.isArray(detail.rects)) return;
+  const rects = detail.rects.filter((r) => r && [r.x, r.y, r.width, r.height].every(Number.isFinite) && r.width > 0 && r.height > 0)
+    .map((r) => ({ x: r.x, y: r.y, width: r.width, height: r.height, radius: Number.isFinite(r.radius) ? Math.max(0, r.radius) : 0 }));
+  if (rects.length) holeSources.set(detail.source, rects);
+  else holeSources.delete(detail.source);
+  flushLayout(false);
+});
+
+function hideCompactPeek() {
+  document.body.classList.remove("sidebar-peek");
+  clearTimeout(peekEndTimer);
+  const finish = () => {
+    if (document.body.classList.contains("sidebar-peek")) return;
+    compactPeekHole = false;
+    el.sidebar.style.willChange = "";
+    flushLayout(false);
+  };
+  const durations = getComputedStyle(el.sidebar).transitionDuration.split(",").map((v) => parseFloat(v) * (v.trim().endsWith("ms") ? 1 : 1000));
+  const duration = Math.max(0, ...durations);
+  if (!duration) finish();
+  else peekEndTimer = setTimeout(finish, duration + 40);
 }
 
 function reportLayout(force = false) {
@@ -1749,7 +1742,7 @@ function render() {
         document.activeElement.blur();
       }
     } else {
-      document.body.classList.remove("sidebar-peek");
+      hideCompactPeek();
       el.sidebar.style.willChange = "";
     }
   }
@@ -2420,6 +2413,8 @@ function wireEvents() {
   const clearSidebarWillChange = (ev) => {
     if (ev.target === el.sidebar) {
       el.sidebar.style.willChange = "";
+      if (ev.type === "transitionend" && ev.propertyName === "transform" && !document.body.classList.contains("sidebar-peek")) compactPeekHole = false;
+      flushLayout(false);
     }
   };
   el.sidebar.addEventListener("transitionend", clearSidebarWillChange);
@@ -2435,6 +2430,9 @@ function wireEvents() {
       if (!document.body.classList.contains("battery-saver") && !reducedMotionQuery.matches) {
         el.sidebar.style.willChange = "transform, opacity";
       }
+      clearTimeout(peekEndTimer);
+      compactPeekHole = true;
+      flushLayout(false);
       document.body.classList.add("sidebar-peek");
       flushLayout(false);
     }
@@ -2461,7 +2459,7 @@ function wireEvents() {
         if (!document.body.classList.contains("battery-saver") && !reducedMotionQuery.matches) {
           el.sidebar.style.willChange = "transform, opacity";
         }
-        document.body.classList.remove("sidebar-peek");
+        hideCompactPeek();
         flushLayout(false);
       }
       peekHideTimer = 0;
@@ -2512,14 +2510,19 @@ function wireEvents() {
     window.addEventListener("pointerup", onUp);
   });
 
-  const overlayObserver = new MutationObserver(() => flushLayout(false));
+  const overlayObserver = new MutationObserver(() => reportLayout(false));
   const overlayRootEl = document.getElementById("overlay-root");
   const menuRootEl = document.getElementById("menu-root");
-  if (overlayRootEl) overlayObserver.observe(overlayRootEl, { attributes: true, attributeFilter: ["hidden"] });
-  if (menuRootEl) overlayObserver.observe(menuRootEl, { attributes: true, attributeFilter: ["hidden"] });
+  for (const root of [overlayRootEl, menuRootEl]) {
+    root?.addEventListener("animationend", () => reportLayout(false));
+    root?.addEventListener("transitionend", () => reportLayout(false));
+  }
+  if (overlayRootEl) overlayObserver.observe(overlayRootEl, { attributes: true, attributeFilter: ["hidden", "class", "style"], childList: true, subtree: true });
+  if (menuRootEl) overlayObserver.observe(menuRootEl, { attributes: true, attributeFilter: ["hidden", "class", "style"], childList: true, subtree: true });
 
   const resizeObserver = new ResizeObserver(() => reportLayout(false));
   resizeObserver.observe(el.content);
+  resizeObserver.observe(el.sidebar);
   window.addEventListener("resize", () => reportLayout(false));
 
   colorSchemeQuery.addEventListener("change", () => {
@@ -2553,7 +2556,7 @@ function wireEvents() {
         if (el.sidebar.contains(document.activeElement)) {
           document.activeElement.blur();
         }
-        document.body.classList.remove("sidebar-peek");
+        hideCompactPeek();
       }
       return;
     }

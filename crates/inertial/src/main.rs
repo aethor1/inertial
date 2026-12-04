@@ -5,6 +5,7 @@ mod agent_scripts;
 mod extensions;
 mod launch;
 mod model;
+mod native_chrome;
 mod pages;
 mod platform;
 mod resources;
