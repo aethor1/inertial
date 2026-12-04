@@ -304,13 +304,22 @@ function mountOverlay(type, dialogEl) {
   entry.onWindowResize = scheduleHoleSync;
   window.addEventListener("resize", entry.onWindowResize);
 
-  entry.openRaf = requestAnimationFrame(() => {
-    entry.openRaf = 0;
-    if (overlaySeq !== seq || entry.closing) return;
+  const noMotion =
+    document.body.classList.contains("battery-saver") ||
+    Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+  if (noMotion) {
     syncHole();
-    void dialogEl.offsetWidth;
     backdrop.classList.add("is-open");
-  });
+  } else {
+    entry.openRaf = requestAnimationFrame(() => {
+      entry.openRaf = 0;
+      if (overlaySeq !== seq || entry.closing) return;
+      syncHole();
+      void dialogEl.offsetWidth;
+      backdrop.classList.add("is-open");
+    });
+  }
 
   currentOverlay = entry;
   return entry;

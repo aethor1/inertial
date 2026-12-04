@@ -77,6 +77,12 @@
   gap: 12px;
   padding: 16px 18px;
   border-bottom: 1px solid var(--line);
+  border-radius: var(--r-lg) var(--r-lg) 0 0;
+}
+
+.palette-input-row:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .palette-search-icon {
@@ -100,6 +106,7 @@
 
 .palette-input::placeholder {
   color: var(--ink-faint);
+  opacity: 1;
 }
 
 .palette-input:focus {
@@ -265,4 +272,21 @@
 body.battery-saver .overlay-backdrop,
 body.battery-saver .overlay-dialog {
   transition: none !important;
+}
+
+body.battery-saver .overlay-dialog,
+body.battery-saver .overlay-backdrop.is-closing .overlay-dialog {
+  transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overlay-backdrop,
+  .overlay-dialog {
+    transition: none !important;
+  }
+
+  .overlay-dialog,
+  .overlay-backdrop.is-closing .overlay-dialog {
+    transform: none !important;
+  }
 }
