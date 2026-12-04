@@ -81,7 +81,10 @@ try {
     if ((Split-Path -Parent $dist) -ne (Join-Path $root 'dist')) { throw "Unexpected package directory $dist" }
     if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
     New-Item -ItemType Directory -Path $dist | Out-Null
-    Copy-Item -LiteralPath $binaries['inertial'] -Destination (Join-Path $dist 'inertial.exe')
+    $clientDll = Join-Path (Split-Path -Parent $binaries['inertial']) 'inertial.dll'
+    if (-not (Test-Path -LiteralPath $clientDll -PathType Leaf)) { throw "Missing $clientDll" }
+    Copy-Item -LiteralPath (Join-Path $cefDir 'bootstrap.exe') -Destination (Join-Path $dist 'inertial.exe')
+    Copy-Item -LiteralPath $clientDll -Destination (Join-Path $dist 'inertial.dll')
     New-Item -ItemType Directory -Path (Join-Path $dist 'bin') | Out-Null
     Copy-Item -LiteralPath $binaries['inertial-cli'] -Destination (Join-Path $dist 'bin\inertial.exe')
     Get-ChildItem -LiteralPath $cefDir -File |

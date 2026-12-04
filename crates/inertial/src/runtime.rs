@@ -4005,7 +4005,7 @@ wrap_request_handler! {
     }
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run(sandbox_info: *mut std::ffi::c_void) -> Result<(), String> {
     let entry_ms = platform::process_age_ms();
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = cef::args::Args::new();
@@ -4015,7 +4015,7 @@ pub fn run() -> Result<(), String> {
     let exit = execute_process(
         Some(args.as_main_args()),
         Some(&mut app),
-        std::ptr::null_mut(),
+        sandbox_info.cast(),
     );
     if exit >= 0 {
         std::process::exit(exit);
@@ -4052,9 +4052,8 @@ pub fn run() -> Result<(), String> {
     );
     CORE.with(|cell| *cell.borrow_mut() = Some(Core::new(model, data.clone())));
     let profile = CefString::from(data.join("profile").to_string_lossy().as_ref());
-    // shortcut: single executable runs without the CEF bootstrap sandbox, enable sandbox when packaging bootstrap support
     let settings = Settings {
-        no_sandbox: 1,
+        no_sandbox: sandbox_info.is_null() as i32,
         root_cache_path: profile.clone(),
         cache_path: profile,
         persist_session_cookies: 1,
@@ -4064,7 +4063,7 @@ pub fn run() -> Result<(), String> {
         Some(args.as_main_args()),
         Some(&settings),
         Some(&mut app),
-        std::ptr::null_mut(),
+        sandbox_info.cast(),
     ) == 0
     {
         return Err("CEF initialization failed".into());
