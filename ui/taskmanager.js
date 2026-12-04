@@ -130,7 +130,7 @@ function setAttr(el, name, value) {
 }
 
 function accentColor() {
-  return getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#3b76f6";
+  return getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#6d8cff";
 }
 
 function drawSparkline(canvas, samples, color, dpr) {
@@ -831,6 +831,25 @@ function onSnapshot(snapshot) {
   renderView(savedFocus);
 }
 
+function onState(state) {
+  if (!state || typeof state !== "object" || !Array.isArray(state.workspaces)) return;
+  const ws = state.workspaces.find((w) => w.id === state.activeWorkspace) || state.workspaces[0];
+  const theme = ws && ws.theme;
+  if (!theme || typeof theme !== "object") return;
+  const root = document.documentElement;
+  if (typeof theme.accent === "string" && theme.accent.trim()) {
+    root.style.setProperty("--accent", theme.accent.trim());
+  }
+  const nebula = Array.isArray(theme.nebula) ? theme.nebula : null;
+  const wsA = (nebula && nebula[0]) || theme.wsA;
+  const wsB = (nebula && nebula[1]) || theme.wsB;
+  const wsC = (nebula && nebula[2]) || theme.wsC;
+  if (typeof wsA === "string" && wsA.trim()) root.style.setProperty("--ws-a", wsA.trim());
+  if (typeof wsB === "string" && wsB.trim()) root.style.setProperty("--ws-b", wsB.trim());
+  if (typeof wsC === "string" && wsC.trim()) root.style.setProperty("--ws-c", wsC.trim());
+  redrawAllSparklines();
+}
+
 function onPower(power) {
   const saver = Boolean(power && power.batterySaver);
   document.body.classList.toggle("battery-saver", saver);
@@ -980,6 +999,7 @@ updateSortIndicators();
 const b = bridge();
 if (b && typeof b.on === "function") {
   b.on("taskmgr", onSnapshot);
+  b.on("state", onState);
   b.on("power", onPower);
   b.on("mods", onMods);
 }
