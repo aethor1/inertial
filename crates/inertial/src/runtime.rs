@@ -257,6 +257,35 @@ impl BrowserSideHandler for Bridge {
     }
 }
 
+const BLOCKED_SWITCHES: &[&str] = &[
+    "browser-subprocess-path",
+    "renderer-cmd-prefix",
+    "gpu-launcher",
+    "utility-cmd-prefix",
+    "plugin-launcher",
+    "ppapi-plugin-launcher",
+    "remote-debugging-port",
+    "remote-debugging-pipe",
+    "remote-debugging-address",
+    "remote-allow-origins",
+    "load-extension",
+    "disable-extensions-except",
+    "user-data-dir",
+    "no-sandbox",
+    "disable-web-security",
+    "allow-file-access-from-files",
+    "allow-running-insecure-content",
+    "ignore-certificate-errors",
+    "proxy-server",
+    "proxy-pac-url",
+    "host-rules",
+    "host-resolver-rules",
+    "js-flags",
+    "log-file",
+    "enable-logging",
+    "single-process",
+];
+
 fn page_request_url_allowed(url: &str) -> bool {
     if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
@@ -3206,8 +3235,13 @@ fn split_rects(rect: &Rect, count: usize, layout: &str, ratios: &[f64]) -> Vec<R
 wrap_app! {
     struct InertialApp { renderer: RenderProcessHandler, extensions: Arc<Mutex<Vec<String>>> }
     impl App {
-        fn on_before_command_line_processing(&self, _process: Option<&CefString>, command: Option<&mut CommandLine>) {
+        fn on_before_command_line_processing(&self, process: Option<&CefString>, command: Option<&mut CommandLine>) {
             if let Some(command) = command {
+                if process.map(CefString::to_string).unwrap_or_default().is_empty() {
+                    for switch in BLOCKED_SWITCHES {
+                        command.remove_switch(Some(&CefString::from(*switch)));
+                    }
+                }
                 // shortcut: CEF 158 actor UI dereferences missing tab metadata, remove GlicActorUi after the upstream child-browser fix
                 command.append_switch_with_value(Some(&CefString::from("disable-features")), Some(&CefString::from("Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,GlicActorUi,SpareRendererForSitePerProcess,BackForwardCache,UseEcoQoSForBackgroundProcess")));
                 command.append_switch(Some(&CefString::from("disable-background-networking")));
@@ -3979,7 +4013,7 @@ pub fn run() -> Result<(), String> {
         std::process::exit(exit);
     }
     let browser_ms = platform::process_age_ms();
-    let launch_urls = launch::parse_args(std::env::args_os().skip(1));
+    let launch_urls = launch::launch_urls();
     let Some(_instance) = platform::SingleInstance::acquire()? else {
         if launch::forward(&launch_urls).is_err() {
             platform::focus_existing_window();

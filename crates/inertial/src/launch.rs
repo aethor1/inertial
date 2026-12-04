@@ -50,6 +50,29 @@ where
         .collect()
 }
 
+const SINGLE_ARGUMENT: &str = "--single-argument ";
+
+pub fn single_argument(command_line: &str) -> Option<&str> {
+    let lower = command_line.to_ascii_lowercase();
+    let start = lower.find(SINGLE_ARGUMENT)? + SINGLE_ARGUMENT.len();
+    Some(&command_line[start..])
+}
+
+pub fn launch_urls() -> Vec<String> {
+    let raw = unsafe {
+        let ptr = windows_sys::Win32::System::Environment::GetCommandLineW();
+        let mut len = 0;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    };
+    match single_argument(&raw) {
+        Some(arg) => normalize_arg(OsStr::new(arg)).into_iter().collect(),
+        None => parse_args(std::env::args_os().skip(1)),
+    }
+}
+
 pub fn normalize_arg(arg: &OsStr) -> Option<String> {
     let raw = arg.to_str()?;
     if raw.starts_with('-') {
@@ -488,6 +511,26 @@ impl Drop for LaunchServer {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn single_argument_takes_the_rest_of_the_command_line_literally() {
+        let raw = r#""C:\Program Files\Inertial\inertial.exe" --single-argument https://example.com/" --browser-subprocess-path=\evil\x.exe --x=""#;
+        let arg = single_argument(raw).unwrap();
+        assert_eq!(
+            arg,
+            r#"https://example.com/" --browser-subprocess-path=\evil\x.exe --x=""#
+        );
+        let url = normalize_arg(OsStr::new(arg)).unwrap();
+        assert!(url.starts_with("https://example.com/"));
+        assert_eq!(
+            single_argument(r#""inertial.exe" --single-argument https://example.com/a b"#),
+            Some("https://example.com/a b")
+        );
+        assert_eq!(
+            single_argument(r#""inertial.exe" https://example.com"#),
+            None
+        );
+    }
 
     fn test_pipe() -> String {
         static NEXT: AtomicU64 = AtomicU64::new(0);

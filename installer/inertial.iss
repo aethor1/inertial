@@ -52,12 +52,11 @@ Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Inertial\Capabilities\Fi
 Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\Inertial\Capabilities\StartMenu"; ValueType: string; ValueName: "StartMenuInternet"; ValueData: "Inertial"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Inertial"; ValueData: "Software\Clients\StartMenuInternet\Inertial\Capabilities"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\InertialURL"; ValueType: string; ValueName: ""; ValueData: "Inertial URL"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\InertialURL"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\InertialURL\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\inertial.exe,0"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\InertialURL\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\inertial.exe"" ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\InertialURL\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\inertial.exe"" --single-argument %1"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\InertialHTML"; ValueType: string; ValueName: ""; ValueData: "Inertial HTML"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\InertialHTML\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\inertial.exe,0"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\InertialHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\inertial.exe"" ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\InertialHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\inertial.exe"" --single-argument %1"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Microsoft\DirectX\UserGpuPreferences"; ValueType: string; ValueName: "{app}\inertial.exe"; ValueData: "GpuPreference=1;"; Flags: uninsdeletevalue
 
 [Code]
