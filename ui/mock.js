@@ -3,6 +3,8 @@
 
   if (typeof window.inertial !== "undefined") return;
 
+  let mockWindow = { maximized: false, focused: true };
+
   function clone(value) {
     if (value === undefined) return undefined;
     if (typeof structuredClone === "function") {
@@ -1571,6 +1573,16 @@
         break;
       }
 
+      case "window.minimize":
+      case "window.close":
+        mockWindow = { ...mockWindow, focused: false };
+        window.__inertialEmit("window", mockWindow);
+        break;
+      case "window.toggleMaximize":
+        mockWindow = { maximized: !mockWindow.maximized, focused: true };
+        window.__inertialEmit("window", mockWindow);
+        break;
+
       case "ui.layout": {
         lastLayout = clone(msg);
         void lastLayout;
@@ -1606,6 +1618,10 @@
           setTimeout(function () {
             if (set.has(handler)) handler(clone(powerState));
           }, 0);
+        } else if (event === "window") {
+          setTimeout(function () {
+            if (set.has(handler)) handler(clone(mockWindow));
+          }, 0);
         } else if (event === "mods") {
           setTimeout(function () {
             if (set.has(handler)) handler(clone(mods));
@@ -1622,6 +1638,7 @@
   setTimeout(function () {
     booted = true;
     window.__inertialEmit("state", state);
+    window.__inertialEmit("window", mockWindow);
     window.__inertialEmit("power", powerState);
     window.__inertialEmit("mods", mods);
   }, 10);
