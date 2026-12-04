@@ -1,3 +1,4 @@
+pub use inertial_cli::data_dir;
 use serde_json::{json, Value};
 use std::{
     env,
@@ -44,19 +45,6 @@ use windows_sys::Win32::{
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(Some(0)).collect()
-}
-
-pub fn data_dir() -> PathBuf {
-    if let Some(dir) = env::var_os("INERTIAL_DATA_DIR").filter(|dir| !dir.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    if let Some(home) = env::var_os("INERTIAL_HOME").filter(|home| !home.is_empty()) {
-        return PathBuf::from(home);
-    }
-    env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-        .join("Inertial")
 }
 
 pub fn chrome_user_data_dir() -> PathBuf {
@@ -137,8 +125,9 @@ pub struct SingleInstance(HANDLE);
 impl SingleInstance {
     pub fn acquire() -> Result<Option<Self>, String> {
         let name = wide(format!(
-            "Local\\Inertial-{}",
-            inertial_cli::current_user_sid().map_err(|e| e.to_string())?
+            "Local\\Inertial-{}-{}",
+            inertial_cli::current_user_sid().map_err(|e| e.to_string())?,
+            inertial_cli::profile_key(&data_dir()).map_err(|e| e.to_string())?
         ));
         unsafe {
             let handle = CreateMutexW(ptr::null(), 1, name.as_ptr());
@@ -416,6 +405,30 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, SendMessageW, HWND_MESSAGE, PBT_APMPOWERSTATUSCHANGE,
     };
+
+    #[test]
+    fn profile_keys_normalize_paths_and_separate_profiles() {
+        let dir = env::temp_dir().join(format!("inertial-profile-key-{}", std::process::id()));
+        let profile = dir.join("Profile");
+        let other = dir.join("Other");
+        let key = inertial_cli::profile_key(&profile).unwrap();
+        assert_eq!(key.len(), 16);
+        assert_eq!(key, inertial_cli::profile_key(&profile).unwrap());
+        assert_eq!(
+            key,
+            inertial_cli::profile_key(&PathBuf::from(format!(
+                "{}\\",
+                profile.to_string_lossy().to_uppercase()
+            )))
+            .unwrap()
+        );
+        assert_eq!(
+            key,
+            inertial_cli::profile_key(&profile.join(".").join("..").join("Profile")).unwrap()
+        );
+        assert_ne!(key, inertial_cli::profile_key(&other).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn memory_watcher_stops_while_idle_or_in_cooldown() {

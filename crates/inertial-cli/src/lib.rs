@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub mod protocol {
     use serde::{Deserialize, Serialize};
@@ -134,13 +134,44 @@ impl Config {
 }
 
 pub fn default_token_file() -> io::Result<PathBuf> {
+    Ok(data_dir().join("agent.token"))
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("INERTIAL_DATA_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = std::env::var_os("INERTIAL_HOME").filter(|home| !home.is_empty()) {
+        return PathBuf::from(home);
+    }
     std::env::var_os("LOCALAPPDATA")
-        .map(|path| PathBuf::from(path).join("Inertial").join("agent.token"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not set"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Inertial")
+}
+
+pub fn profile_key(data: &Path) -> io::Result<String> {
+    fs::create_dir_all(data)?;
+    let canonical = fs::canonicalize(data)?;
+    let normalized = canonical
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid profile path"))?
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    let hash = normalized
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    Ok(format!("{hash:016x}"))
 }
 
 pub fn default_pipe_path() -> io::Result<String> {
-    Ok(format!(r"\\.\pipe\inertial-agent-{}", current_user_sid()?))
+    Ok(format!(
+        r"\\.\pipe\inertial-agent-{}-{}",
+        current_user_sid()?,
+        profile_key(&data_dir())?
+    ))
 }
 
 #[cfg(windows)]
