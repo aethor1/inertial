@@ -1989,6 +1989,9 @@ impl Core {
         };
         let mut snapshot = sleep_hooks::gather_signals(self, system);
         for tab in &mut snapshot.tabs {
+            if tab.state != SleepState::Discarded {
+                tab.renderer = self.pids.get(&tab.id).copied();
+            }
             if let Some(sample) = self
                 .pids
                 .get(&tab.id)

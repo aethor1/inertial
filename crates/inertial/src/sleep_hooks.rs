@@ -44,6 +44,7 @@ pub fn gather_signals(host: &mut impl SleepHost, system: System) -> Snapshot {
                 gpu_bytes: 0,
                 net_bytes_per_sec: 0,
                 host: host_of(&tab.url),
+                renderer: None,
             })
             .collect(),
     }
