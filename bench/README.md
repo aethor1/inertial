@@ -6,7 +6,7 @@ Run from the repo root in Windows PowerShell 5.1. Chrome and Edge are detected a
 .\bench\bench.ps1 -InertialExe C:\path\to\inertial-browser.exe
 ```
 
-The CLI defaults to sibling `inertial.exe`; override with `-InertialCli`. Browser overrides are `-ChromeExe` and `-EdgeExe`.
+The CLI defaults to `bin\inertial.exe` next to the browser (the packaged layout), else sibling `inertial.exe`; override with `-InertialCli`. Browser overrides are `-ChromeExe` and `-EdgeExe`.
 
 Preview detection and planned cases without launching browsers:
 

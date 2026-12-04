@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Inertial', 'Chrome', 'Edge')][string[]]$Targets = @('Inertial', 'Chrome', 'Edge'),
     [ValidatePattern('^(All|[1-9][0-9]*)$')][string[]]$Tabs = @('10', '50', '150'),
-    [string]$UrlFile = (Join-Path $PSScriptRoot 'urls.txt'),
+    [string]$UrlFile,
     [ValidateRange(1, 100)][int]$StartRuns = 3,
     [ValidateRange(0, 86400)][double]$SettleSeconds,
     [ValidateRange(1, 86400)][double]$IdleSeconds = 60,
@@ -18,6 +18,7 @@ $ErrorActionPreference = 'Stop'
 $customSettle = $PSBoundParameters.ContainsKey('SettleSeconds')
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 $utf8 = New-Object Text.UTF8Encoding($false)
+if (-not $UrlFile) { $UrlFile = Join-Path $PSScriptRoot 'urls.txt' }
 $urlsPath = (Resolve-Path -LiteralPath $UrlFile).ProviderPath
 $defaultUrls = $urlsPath -eq (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'urls.txt')).ProviderPath
 $urls = @(Get-Content -LiteralPath $urlsPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
@@ -524,7 +525,10 @@ $executables = @{
     Chrome = Find-Browser 'Chrome' $ChromeExe
     Edge = Find-Browser 'Edge' $EdgeExe
 }
-if (-not $InertialCli -and $executables.Inertial) { $InertialCli = Join-Path (Split-Path -Parent $executables.Inertial) 'inertial.exe' }
+if (-not $InertialCli -and $executables.Inertial) {
+    $dir = Split-Path -Parent $executables.Inertial
+    $InertialCli = @((Join-Path $dir 'bin\inertial.exe'), (Join-Path $dir 'inertial.exe')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
 $InertialCli = Resolve-Executable $InertialCli
 $date = Get-Date
 $resultsDir = Join-Path $PSScriptRoot 'results'
