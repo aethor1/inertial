@@ -1222,7 +1222,7 @@ impl Core {
         self.changed();
     }
     fn sync(&mut self) -> Result<(), String> {
-        if self.closing {
+        if self.closing || !self.ready {
             return Ok(());
         }
         let canceled: Vec<_> = self
@@ -2161,6 +2161,9 @@ impl Core {
         }
         self.emit_extensions();
         self.emit_agent_status();
+        if let Err(error) = self.sync() {
+            eprintln!("restore active tab: {error}");
+        }
         self.changed();
     }
     fn reconcile_agent(&mut self) -> Result<(), String> {
@@ -3304,6 +3307,7 @@ wrap_browser_process_handler! {
     impl BrowserProcessHandler {
         fn default_client(&self) -> Option<Client> { Some(BrowserClient::new("external".into(), 0)) }
         fn on_context_initialized(&self) {
+            CORE.with(|cell| { if let Some(core) = cell.borrow().as_ref() { log_line(&core.data, &format!("boot context {}", platform::process_age_ms())); } });
             scheme::register();
             router().add_handler(Arc::new(Bridge), false);
             CORE.with(|cell| { if let Some(core) = cell.borrow_mut().as_mut() { core.lifecycle.ui_pending = true; } });
@@ -4201,6 +4205,15 @@ mod tests {
             "https://example.com/"
         ));
         assert!(page_request_url_allowed("about:blank", ""));
+    }
+    #[test]
+    fn content_restore_waits_for_sidebar_paint() {
+        let mut core = Core::new(Model::default(), PathBuf::new());
+        assert!(core.model.state.active_tab.is_some());
+        assert!(core.sync().is_ok());
+        assert_eq!(core.lifecycle.creating_ids().count(), 0);
+        core.ready = true;
+        assert_eq!(core.sync().unwrap_err(), "window not ready");
     }
     #[test]
     fn bridge_restricts_internal_commands_to_their_browser_and_frame() {
