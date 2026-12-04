@@ -223,7 +223,12 @@ impl BrowserSideHandler for Bridge {
                     return;
                 }
                 let target = value["url"].as_str().unwrap_or("");
-                if !page_request_url_allowed(target) {
+                let opener = content
+                    .as_deref()
+                    .and_then(|id| core.model.tab(id))
+                    .map(|tab| tab.url.clone())
+                    .unwrap_or_default();
+                if !page_request_url_allowed(target, &opener) {
                     callback.lock().unwrap().failure(403, "disallowed url");
                     return;
                 }
@@ -282,15 +287,26 @@ const BLOCKED_SWITCHES: &[&str] = &[
     "single-process",
 ];
 
-fn page_request_url_allowed(url: &str) -> bool {
+fn page_request_url_allowed(url: &str, opener: &str) -> bool {
     if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
-    let head = |prefix: &str| {
-        url.get(..prefix.len())
+    let starts = |s: &str, prefix: &str| {
+        s.get(..prefix.len())
             .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
     };
-    head("http://") || head("https://") || url.eq_ignore_ascii_case("about:blank")
+    if starts(url, "http://") || starts(url, "https://") || url.eq_ignore_ascii_case("about:blank")
+    {
+        return true;
+    }
+    starts(url, "file:///") && starts(opener, "file:///")
+}
+
+fn opener_url(browser: Option<&Browser>) -> String {
+    browser
+        .and_then(|b| b.main_frame())
+        .map(|f| CefString::from(&f.url()).to_string())
+        .unwrap_or_default()
 }
 
 fn bridge_allowed(cmd: &str, ui: bool, trusted: bool, main: bool, content: bool) -> bool {
@@ -3659,7 +3675,7 @@ wrap_life_span_handler! {
             if self.id == "external" { return 0; }
             let url = url.map(CefString::to_string).unwrap_or_default();
             let url = if url.is_empty() { "about:blank".to_owned() } else { url };
-            if self.id != "ui" && !page_request_url_allowed(&url) { return 1; }
+            if self.id != "ui" && !page_request_url_allowed(&url, &opener_url(browser.as_deref())) { return 1; }
             CORE.with(|cell| {
                 let Ok(mut slot) = cell.try_borrow_mut() else { return 1; };
                 let Some(core) = slot.as_mut().filter(|core| !core.closing) else { return 1; };
@@ -3975,7 +3991,7 @@ wrap_request_handler! {
         fn on_open_urlfrom_tab(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, url: Option<&CefString>, disposition: WindowOpenDisposition, _gesture: i32) -> i32 {
             if self.id == "external" { return 0; }
             let url = url.map(CefString::to_string).unwrap_or_default();
-            if self.id != "ui" && !page_request_url_allowed(&url) { return 1; }
+            if self.id != "ui" && !page_request_url_allowed(&url, &opener_url(browser.as_deref())) { return 1; }
             let opener = self.id.clone();
             let identifier = browser.map(|browser| browser.identifier());
             later(0, move |core| {
@@ -4170,10 +4186,25 @@ mod tests {
             "\nhttps://example.com",
             " https://example.com",
         ] {
-            assert!(!page_request_url_allowed(url), "{url:?}");
+            assert!(
+                !page_request_url_allowed(url, "https://example.com/"),
+                "{url:?}"
+            );
         }
-        assert!(page_request_url_allowed("HTTPS://example.com/path"));
-        assert!(page_request_url_allowed("about:blank"));
+        assert!(page_request_url_allowed("HTTPS://example.com/path", ""));
+        assert!(page_request_url_allowed(
+            "file:///C:/a.html",
+            "file:///C:/b.html"
+        ));
+        assert!(!page_request_url_allowed(
+            "file://host/share",
+            "file:///C:/b.html"
+        ));
+        assert!(!page_request_url_allowed(
+            "file:///C:/a.html",
+            "https://example.com/"
+        ));
+        assert!(page_request_url_allowed("about:blank", ""));
     }
     #[test]
     fn bridge_restricts_internal_commands_to_their_browser_and_frame() {
@@ -4191,11 +4222,11 @@ mod tests {
         assert!(!bridge_allowed("glance.open", false, true, true, true));
         assert!(!bridge_allowed("settings.set", false, true, true, true));
         assert!(!bridge_allowed("tab.close", false, true, true, true));
-        assert!(page_request_url_allowed("https://example.com"));
-        assert!(!page_request_url_allowed("inertial://ui/index.html"));
-        assert!(!page_request_url_allowed("  INERTIAL://taskmanager"));
-        assert!(!page_request_url_allowed("javascript:alert(1)"));
-        assert!(!page_request_url_allowed(""));
+        assert!(page_request_url_allowed("https://example.com", ""));
+        assert!(!page_request_url_allowed("inertial://ui/index.html", ""));
+        assert!(!page_request_url_allowed("  INERTIAL://taskmanager", ""));
+        assert!(!page_request_url_allowed("javascript:alert(1)", ""));
+        assert!(!page_request_url_allowed("", ""));
     }
     #[test]
     fn deferred_agent_command_does_not_survive_reenable() {
