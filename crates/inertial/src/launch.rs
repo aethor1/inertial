@@ -214,7 +214,8 @@ fn encode_path_segment(segment: &str) -> String {
 
 pub fn default_pipe_path() -> Result<String, String> {
     let sid = inertial_cli::current_user_sid().map_err(|e| e.to_string())?;
-    Ok(format!(r"\\.\pipe\inertial-open-{sid}"))
+    let key = inertial_cli::profile_key(&crate::platform::data_dir()).map_err(|e| e.to_string())?;
+    Ok(format!(r"\\.\pipe\inertial-open-{sid}-{key}"))
 }
 
 pub fn forward(urls: &[String]) -> Result<(), String> {

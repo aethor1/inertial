@@ -106,7 +106,7 @@ impl Sampler { pub fn new() -> Self; pub fn sample(&mut self, pids: &[u32]) -> V
 CPU/IO/memory from Win32 (`GetProcessTimes`, `GetProcessMemoryInfo`/`PROCESS_MEMORY_COUNTERS_EX2`, `GetProcessIoCounters`), GPU from PDH counters `\GPU Engine(pid_*)\Utilization Percentage` and `\GPU Process Memory(pid_*)\{Dedicated,Shared} Usage`. Process kind from the child cmdline `--type=` flag. Tab ↔ renderer PID mapping and per-tab network bytes are the core's job (CEF `CefFrame`/DevTools `Network` events).
 
 ## Agent control (for Claude Code / Codex, zero LLM tokens spent on transport)
-- No TCP port. The core serves a Windows named pipe `\\.\pipe\inertial-agent-<user SID>` with a DACL that only allows the current user, and also requires the token in `%LOCALAPPDATA%\Inertial\agent.token` (32 random bytes hex, regenerated each launch). Toggle in the sidebar menu and settings; off = pipe closed.
+- No TCP port. The core serves a Windows named pipe `\\.\pipe\inertial-agent-<user SID>-<profile key>` with a DACL that only allows the current user, and also requires the token in `<data directory>\agent.token` (32 random bytes hex, regenerated each launch); `INERTIAL_AGENT_PIPE` and `INERTIAL_AGENT_TOKEN_FILE` override these defaults. Toggle in the sidebar menu and settings; off = pipe closed.
 - Protocol: one JSON request per line, one JSON response per line.
 - `inertial` CLI (crate `inertial-cli`), output is compact text by default, `--json` for JSON:
   - `inertial see [--tab ID]` → url, title, then readable text of the active (or given) tab, trimmed to `--max-chars` (default 6000); `--interactive` lists clickable/editable elements as `[n] role "label"`.
@@ -122,6 +122,7 @@ CPU/IO/memory from Win32 (`GetProcessTimes`, `GetProcessMemoryInfo`/`PROCESS_MEM
 `%LOCALAPPDATA%\Inertial\` → `profile\` (CEF cache/cookies/extensions), `session.json` (State minus live fields, written atomically on change, debounced 1 s), `sleep-history.json`, `settings.json`, `agent.token`. `%APPDATA%\Inertial\mods\` for user CSS.
 
 ## Startup path (boot speed)
+The mutex and URL-forwarding launch pipe are scoped to the user SID plus a stable FNV-1a 64-bit hash of the canonical, lowercased data directory (`INERTIAL_DATA_DIR`, then `INERTIAL_HOME`, then the default); launches for the same profile forward to its existing window, while different profiles run independently.
 Single-instance check via named mutex → read session.json → create the window and UI view immediately with a cached first-paint HTML → create only the active tab's browser → everything else (extensions warm-up, sleep engine, taskmgr) after first paint. CEF switches: `--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion` (occlusion is handled by us), `--disable-background-networking`, `--enable-features=IntensiveWakeUpThrottling,BackForwardCache`, `--renderer-process-limit` unset, `--process-per-site`.
 
 ## Release
