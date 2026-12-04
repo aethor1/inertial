@@ -1310,6 +1310,15 @@
         break;
       }
 
+      case "essential.open": {
+        const essential = state.essentials.find((e) => e.id === msg.id);
+        if (!essential) return;
+        const candidates = state.tabs.filter((t) => t.url === essential.url && t.workspace !== "agents" && findWorkspace(t.workspace));
+        const tab = candidates.find((t) => t.workspace === state.activeWorkspace) || candidates[0];
+        handleCommand(tab ? { cmd: "tab.activate", id: tab.id } : { cmd: "tab.new", url: essential.url });
+        break;
+      }
+
       case "essential.remove": {
         const before = state.essentials.length;
         state.essentials = state.essentials.filter(function (e) {

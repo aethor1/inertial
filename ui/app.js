@@ -1733,13 +1733,7 @@ function wireSidebarDelegation() {
     setRovingEssEl(tile);
     const ess = (state.essentials || []).find((e) => e.id === tile.dataset.essentialId);
     if (!ess) return;
-    const wsMatch = state.tabs.find((t) => t.workspace === state.activeWorkspace && t.url === ess.url);
-    const anyMatch = wsMatch || state.tabs.find((t) => t.url === ess.url);
-    if (anyMatch) {
-      send({ cmd: "tab.activate", id: anyMatch.id });
-    } else {
-      send({ cmd: "tab.new", url: ess.url, workspace: state.activeWorkspace });
-    }
+    send({ cmd: "essential.open", id: ess.id });
   });
 
   el.essentials.addEventListener("contextmenu", (ev) => {

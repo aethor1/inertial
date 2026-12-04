@@ -340,8 +340,7 @@ fn build_world(seed: u64, counts: [usize; 8], research_hosts: usize, hoard: bool
                     })
                 }
                 Kind::Research => {
-                    let first =
-                        START + rng.range(0.0, 7.0 * DAY as f64 - 4.0 * HOUR as f64) as u64;
+                    let first = START + rng.range(0.0, 7.0 * DAY as f64 - 4.0 * HOUR as f64) as u64;
                     let first = rng.morning(first);
                     opened = if hoard { START } else { first };
                     let mut v = vec![first];
@@ -829,11 +828,10 @@ mod tests {
         let hosts: std::collections::HashSet<_> = w.tabs.iter().map(|t| &t.host).collect();
         assert_eq!((w.tabs.len(), hosts.len()), (260, 110));
         assert!(w.tabs.iter().all(|t| t.opened == START));
-        assert!(
-            w.tabs
-                .iter()
-                .all(|t| t.visits.windows(2).all(|p| p[1] > p[0]))
-        );
+        assert!(w
+            .tabs
+            .iter()
+            .all(|t| t.visits.windows(2).all(|p| p[1] > p[0])));
     }
 
     #[test]

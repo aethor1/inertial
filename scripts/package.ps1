@@ -25,14 +25,18 @@ try {
     }
 
     if (-not $SkipBuild) {
-        $buildArgs = @('build', '-p', 'inertial', '-p', 'inertial-cli', '--locked')
+        $buildArgs = @('build', '-p', 'inertial', '-p', 'inertial-cli', '--locked', '--message-format=json-render-diagnostics')
         if ($CargoProfile -eq 'release') { $buildArgs += '--release' }
         else { $buildArgs += @('--profile', $(if ($CargoProfile -eq 'debug') { 'dev' } else { $CargoProfile })) }
-        & cargo @buildArgs
+        $buildMessages = @(& cargo @buildArgs | ForEach-Object {
+            $message = $_ | ConvertFrom-Json
+            if ($message.reason -eq 'compiler-message' -and $message.message.rendered) { Write-Host $message.message.rendered }
+            $message
+        })
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
     }
 
-    $metadataJson = & cargo metadata --format-version 1 --no-deps
+    $metadataJson = & cargo metadata --format-version 1 --locked
     if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
     $metadata = $metadataJson | ConvertFrom-Json
     $profileDir = Join-Path $metadata.target_directory $(if ($CargoProfile -eq 'dev') { 'debug' } else { $CargoProfile })
@@ -45,30 +49,33 @@ try {
         if (-not (Test-Path -LiteralPath $binaries[$packageName] -PathType Leaf)) { throw "Missing $($binaries[$packageName])" }
     }
 
-    $output = Get-ChildItem -LiteralPath (Join-Path $profileDir 'build') -Directory |
-        Where-Object { $_.Name -like 'cef-dll-sys-*' } |
-        ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName 'output') -ErrorAction SilentlyContinue } |
-        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-    if ($output) {
-        $cefLine = Get-Content -LiteralPath $output.FullName | Where-Object { $_ -like 'cargo::metadata=CEF_DIR=*' } | Select-Object -Last 1
-        if (-not $cefLine) { throw "No CEF_DIR metadata in $($output.FullName)" }
+    $cefPackages = @($metadata.packages | Where-Object { $_.name -eq 'cef-dll-sys' })
+    if ($cefPackages.Count -ne 1) { throw 'Expected one resolved cef-dll-sys dependency' }
+    $cefPkg = $cefPackages[0]
+    $cefVersion = ($cefPkg.version -split '\+', 2)[-1]
+    $receiptPath = $binaries['inertial'] + '.cef.json'
+    $binaryHash = (Get-FileHash -LiteralPath $binaries['inertial'] -Algorithm SHA256).Hash
+    if ($SkipBuild) {
+        if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { throw 'No verified CEF receipt; run package.ps1 without -SkipBuild first' }
+        $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
+        if ($receipt.binaryHash -ne $binaryHash -or $receipt.packageId -ne $cefPkg.id) { throw 'CEF receipt does not match this binary and dependency; run without -SkipBuild' }
+        $cefDir = $receipt.cefDir
+    } else {
+        $cefBuild = @($buildMessages |
+            Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -eq $cefPkg.id })
+        if ($cefBuild.Count -ne 1) { throw 'Could not identify the active cef-dll-sys build output' }
+        $output = Join-Path (Split-Path -Parent $cefBuild[0].out_dir) 'output'
+        $cefLine = Get-Content -LiteralPath $output | Where-Object { $_ -like 'cargo::metadata=CEF_DIR=*' } | Select-Object -Last 1
+        if (-not $cefLine) { throw "No CEF_DIR metadata in $output" }
         $cefDir = $cefLine.Substring('cargo::metadata=CEF_DIR='.Length)
-    } elseif ($env:CEF_PATH -and (Test-Path -LiteralPath $env:CEF_PATH)) {
-        $fullMetaJson = & cargo metadata --format-version 1
-        if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
-        $cefPkg = ($fullMetaJson | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'cef-dll-sys' } | Select-Object -First 1
-        $cefVer = if ($cefPkg) { ($cefPkg.version -split '\+', 2)[-1] } else { $null }
-        $cefDlls = @(Get-ChildItem -LiteralPath $env:CEF_PATH -Recurse -File -Filter libcef.dll | Sort-Object LastWriteTimeUtc -Descending)
-        $cefDll = if ($cefVer) {
-            $verPattern = "(^|[\\/._-])$([regex]::Escape($cefVer))($|[\\/+_-])"
-            $cefDlls | Where-Object { $_.DirectoryName -match $verPattern } | Select-Object -First 1
-        }
-        if (-not $cefDll) { $cefDll = $cefDlls | Select-Object -First 1 }
-        if ($cefDll) { $cefDir = $cefDll.DirectoryName }
     }
-    if (-not $cefDir) { throw "No cef-dll-sys build output found in $profileDir and no libcef.dll under CEF_PATH" }
+    $archive = Get-Content -Raw -LiteralPath (Join-Path $cefDir 'archive.json') | ConvertFrom-Json
+    if ($archive.name -notmatch ('^cef_binary_' + [regex]::Escape($cefVersion) + '(\+|_|$)')) { throw "CEF runtime does not match dependency version $cefVersion" }
     foreach ($name in 'libcef.dll', 'icudtl.dat') {
         if (-not (Test-Path -LiteralPath (Join-Path $cefDir $name) -PathType Leaf)) { throw "Missing CEF runtime file $name in $cefDir" }
+    }
+    if (-not $SkipBuild) {
+        @{ binaryHash = $binaryHash; packageId = $cefPkg.id; cefDir = $cefDir } | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
     }
 
     $dist = [IO.Path]::GetFullPath((Join-Path $root 'dist\Inertial'))

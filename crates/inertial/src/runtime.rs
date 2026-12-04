@@ -42,6 +42,34 @@ struct Metrics {
     net: HashMap<String, (u64, u64)>,
 }
 
+#[derive(Default)]
+struct SaveDebounce {
+    generation: u64,
+    pending: Option<u64>,
+}
+
+impl SaveDebounce {
+    fn changed(&mut self) -> (u64, bool) {
+        self.generation += 1;
+        let first = self.pending.is_none();
+        self.pending.get_or_insert(self.generation);
+        (self.generation, first)
+    }
+
+    fn take(&mut self, generation: u64, maximum: bool) -> bool {
+        let due = if maximum {
+            self.pending == Some(generation)
+        } else {
+            generation == self.generation
+        };
+        due && self.pending.take().is_some()
+    }
+}
+
+fn sampling_needed(sleep_enabled: bool, taskmgr: bool) -> bool {
+    sleep_enabled || taskmgr
+}
+
 #[cfg(not(test))]
 wrap_task! {
     struct UiTask { job: Arc<Mutex<Option<Job>>> }
@@ -303,6 +331,7 @@ impl AgentReply {
 struct Content {
     browser: Browser,
     registration: Option<Registration>,
+    restore_scroll: Option<[f64; 2]>,
 }
 struct Pending {
     reply: AgentReply,
@@ -559,13 +588,15 @@ struct Core {
     ui: Option<BrowserView>,
     content: HashMap<String, Content>,
     lifecycle: Lifecycle,
+    popups: HashMap<(i32, i32), (String, u64)>,
+    scroll_captures: HashMap<i32, (String, i32)>,
     page_signals: HashSet<(i32, String, String)>,
     rect: Rect,
     overlay_open: bool,
     split_rects: HashMap<String, Rect>,
     glance_rect: Option<Rect>,
     state_pending: bool,
-    save_generation: u64,
+    save_debounce: SaveDebounce,
     ready: bool,
     closing: bool,
     credentials: Option<agent::Credentials>,
@@ -642,6 +673,8 @@ impl Core {
             ui: None,
             content: HashMap::new(),
             lifecycle: Lifecycle::default(),
+            popups: HashMap::new(),
+            scroll_captures: HashMap::new(),
             page_signals: HashSet::new(),
             rect: Rect {
                 x: 260,
@@ -653,7 +686,7 @@ impl Core {
             split_rects: HashMap::new(),
             glance_rect: None,
             state_pending: false,
-            save_generation: 0,
+            save_debounce: SaveDebounce::default(),
             ready: false,
             closing: false,
             credentials: None,
@@ -813,15 +846,18 @@ impl Core {
                 core.emit("state", &serde_json::to_value(&core.model.state).unwrap());
             });
         }
-        self.save_generation += 1;
-        let generation = self.save_generation;
-        later(1000, move |core| {
-            if generation == core.save_generation {
-                if let Err(error) = core.model.save(&core.data) {
-                    eprintln!("save session: {error}");
-                }
+        let (generation, first) = self.save_debounce.changed();
+        later(1000, move |core| core.save_session(generation, false));
+        if first {
+            later(5000, move |core| core.save_session(generation, true));
+        }
+    }
+    fn save_session(&mut self, generation: u64, maximum: bool) {
+        if self.save_debounce.take(generation, maximum) {
+            if let Err(error) = self.model.save(&self.data) {
+                eprintln!("save session: {error}");
             }
-        });
+        }
     }
     fn browser(&self, id: &str) -> Option<Browser> {
         self.content
@@ -1111,6 +1147,24 @@ impl Core {
                 close_child(&entry.browser);
             }
         }
+    }
+    fn finish_discard(&mut self, message: i32, scroll: Option<[f64; 2]>) {
+        let Some((id, identifier)) = self.scroll_captures.remove(&message) else {
+            return;
+        };
+        if !self.current_browser(&id, Some(identifier))
+            || !self
+                .model
+                .tab(&id)
+                .is_some_and(|tab| tab.sleep == SleepState::Discarded)
+        {
+            return;
+        }
+        if let Some(scroll) = scroll.filter(|point| point.iter().all(|v| v.is_finite())) {
+            self.model.tab_mut(&id).unwrap().scroll = scroll;
+        }
+        self.close_content(&id);
+        self.changed();
     }
     fn sync(&mut self) -> Result<(), String> {
         if self.closing {
@@ -1653,6 +1707,9 @@ impl Core {
             }
             "nav.go" => {
                 self.model.command(value)?;
+                if let Some(entry) = self.content.get_mut(&id) {
+                    entry.restore_scroll = None;
+                }
                 let was_placeholder = self.sleeping_placeholders.remove(&id);
                 self.error_tabs.remove(&id);
                 if was_placeholder {
@@ -1879,6 +1936,14 @@ impl Core {
     }
     fn sleep_tick(&mut self) {
         if self.closing {
+            return;
+        }
+        if !sampling_needed(
+            self.policy().is_some(),
+            !self.taskmgr_subscribers.is_empty(),
+        ) {
+            self.sleep_delay = 15000;
+            self.schedule_sleep();
             return;
         }
         let gpu = self.sleep_tick.sample_gpu();
@@ -2704,7 +2769,34 @@ impl SleepHost for Core {
         )
     }
     fn close_browser(&mut self, id: &str) -> Result<(), String> {
-        self.close_content(id);
+        let Some(browser) = self.browser(id) else {
+            self.close_content(id);
+            return Ok(());
+        };
+        if self
+            .model
+            .tab(id)
+            .is_some_and(|tab| tab.sleep == SleepState::Frozen)
+        {
+            let _ = self.lifecycle(id, "active");
+        }
+        let message = self.next_cdp;
+        self.scroll_captures
+            .insert(message, (id.into(), browser.identifier()));
+        if self
+            .cdp(
+                id,
+                "Runtime.evaluate",
+                json!({"expression":"[window.scrollX,window.scrollY]","returnByValue":true}),
+                None,
+            )
+            .is_err()
+        {
+            self.scroll_captures.remove(&message);
+            self.close_content(id);
+        } else {
+            later(1000, move |core| core.finish_discard(message, None));
+        }
         Ok(())
     }
     fn create_browser(&mut self, id: &str) -> Result<(), String> {
@@ -2718,6 +2810,13 @@ wrap_dev_tools_message_observer! {
         fn on_dev_tools_method_result(&self, _browser: Option<&mut Browser>, id: i32, success: i32, result: Option<&[u8]>) {
             let result = result.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()).unwrap_or(Value::Null);
             later(0, move |core| {
+                if core.scroll_captures.contains_key(&id) {
+                    let scroll = (success != 0)
+                        .then(|| serde_json::from_value(result["result"]["value"].clone()).ok())
+                        .flatten();
+                    core.finish_discard(id, scroll);
+                    return;
+                }
                 if let Some(pending) = core.pending.remove(&id) {
                     if success == 0 && navigation_context_lost(&result) {
                         if let Some((request, deadline, generation)) = pending.retry.as_ref() {
@@ -3247,7 +3346,7 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> { Some(Loading::new(self.id.clone())) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(Display::new(self.id.clone())) }
         fn focus_handler(&self) -> Option<FocusHandler> {
-            (self.id != "ui" && self.id != "external" && self.id != "glance")
+            (self.id != "ui" && self.id != "external")
                 .then(|| Focus::new(self.id.clone()))
         }
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
@@ -3372,7 +3471,9 @@ wrap_life_span_handler! {
                                 frame.load_url(Some(&CefString::from(url.as_str())));
                             }
                         }
-                        core.content.insert(id, Content { browser, registration: None });
+                        core.popups.retain(|_, (tab, _)| tab != &id);
+                        let restore_scroll = core.model.tab(&id).map(|tab| tab.scroll).filter(|scroll| *scroll != [0.0; 2]);
+                        core.content.insert(id, Content { browser, registration: None, restore_scroll });
                         let _ = core.sync();
                         core.changed();
                     }
@@ -3435,6 +3536,13 @@ wrap_life_span_handler! {
             let Some(identifier) = browser.map(|b| b.identifier()) else { return; };
             later(0, move |core| {
                 core.browsers.remove(&identifier);
+                let aborted: Vec<_> = core.popups.keys().filter(|(opener, _)| *opener == identifier).copied().collect();
+                for key in aborted {
+                    if let Some((tab, generation)) = core.popups.remove(&key) {
+                        core.lifecycle.abort_create(&tab, generation);
+                        let _ = core.model.close_tab(&tab);
+                    }
+                }
                 core.page_signals.retain(|(browser, _, _)| *browser != identifier);
                 core.clear_taskmgr_subscribers(identifier, None);
                 let confirmed_close = core.confirmed_tab_closes.remove(&identifier);
@@ -3499,11 +3607,40 @@ wrap_life_span_handler! {
                 }
             });
         }
-        fn on_before_popup(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _popup_id: i32, url: Option<&CefString>, _name: Option<&CefString>, _disposition: WindowOpenDisposition, _gesture: i32, _features: Option<&PopupFeatures>, _window: Option<&mut WindowInfo>, _client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>, _extra: Option<&mut Option<DictionaryValue>>, _no_js: Option<&mut i32>) -> i32 {
+        fn on_before_popup(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, popup_id: i32, url: Option<&CefString>, _name: Option<&CefString>, disposition: WindowOpenDisposition, _gesture: i32, _features: Option<&PopupFeatures>, window: Option<&mut WindowInfo>, client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>, _extra: Option<&mut Option<DictionaryValue>>, _no_js: Option<&mut i32>) -> i32 {
             if self.id == "external" { return 0; }
             let url = url.map(CefString::to_string).unwrap_or_default();
+            let url = if url.is_empty() { "about:blank".to_owned() } else { url };
             if self.id != "ui" && !page_request_url_allowed(&url) { return 1; }
-            later(0, move |core| { let _ = core.command(&json!({"cmd":"tab.new","url":url})); }); 1
+            CORE.with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else { return 1; };
+                let Some(core) = slot.as_mut().filter(|core| !core.closing) else { return 1; };
+                let (Some(browser), Some(window), Some(client), Some(parent)) = (browser, window, client, core.window.as_ref()) else { return 1; };
+                if !core.current_browser(&self.id, Some(browser.identifier())) { return 1; }
+                let mut info = window.clone().set_as_child(parent.window_handle(), &core.rect);
+                info.style &= !WS_VISIBLE;
+                info.ex_style |= WS_EX_NOACTIVATE;
+                let foreground = disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
+                let opener = if self.id == "glance" { core.model.state.active_tab.as_deref().unwrap_or(&self.id) } else { &self.id };
+                let opener = opener.to_owned();
+                let Ok(id) = core.model.new_child_tab(&opener, &url, foreground) else { return 1; };
+                let EnsureAction::Create(generation) = core.lifecycle.begin_ensure(&id, &url) else { return 1; };
+                *window = info;
+                *client = Some(BrowserClient::new(id.clone(), generation));
+                core.popups.insert((browser.identifier(), popup_id), (id, generation));
+                0
+            })
+        }
+        fn on_before_popup_aborted(&self, browser: Option<&mut Browser>, popup_id: i32) {
+            let Some(identifier) = browser.map(|browser| browser.identifier()) else { return; };
+            later(0, move |core| {
+                if let Some((id, generation)) = core.popups.remove(&(identifier, popup_id)) {
+                    core.lifecycle.abort_create(&id, generation);
+                    let _ = core.model.close_tab(&id);
+                    let _ = core.sync();
+                    core.changed();
+                }
+            });
         }
     }
 }
@@ -3541,6 +3678,18 @@ wrap_load_handler! {
             }
             let Some(frame) = frame else { return; };
             let url = CefString::from(&frame.url()).to_string();
+            if self.id != "ui" && !pages::is_transient_url(&url) {
+                let id = self.id.clone();
+                let identifier = browser.as_deref().map(|b| b.identifier());
+                let frame = frame.clone();
+                later(0, move |core| {
+                    if !core.current_browser(&id, identifier) { return; }
+                    if let Some(scroll) = core.content.get_mut(&id).and_then(|entry| entry.restore_scroll.take()) {
+                        let js = format!("window.scrollTo({},{})", scroll[0], scroll[1]);
+                        frame.execute_java_script(Some(&CefString::from(js.as_str())), None, 0);
+                    }
+                });
+            }
             if !scheme::is_trusted_url(&url) {
                 return;
             }
@@ -3683,6 +3832,15 @@ wrap_jsdialog_handler! {
 wrap_focus_handler! {
     struct Focus { id: String }
     impl FocusHandler {
+        fn on_set_focus(&self, _browser: Option<&mut Browser>, _source: FocusSource) -> i32 {
+            CORE.with(|cell| {
+                cell.try_borrow().ok().and_then(|slot| slot.as_ref().map(|core| {
+                    core.model.agent_owned.contains(&self.id)
+                        || (core.model.state.active_tab.as_ref() != Some(&self.id)
+                            && !core.model.state.split.as_ref().is_some_and(|split| split.tab_ids.contains(&self.id)))
+                })).unwrap_or(false) as i32
+            })
+        }
         fn on_got_focus(&self, browser: Option<&mut Browser>) {
             let id = self.id.clone();
             let identifier = browser.map(|browser| browser.identifier());
@@ -3766,10 +3924,23 @@ wrap_request_handler! {
             // shortcut: per-tab network counts completed response bodies and upload bodies only, switch to CDP Network events if streaming or header bytes matter
             (self.id != "ui").then(|| NetCounter::new(self.id.clone()))
         }
-        fn on_open_urlfrom_tab(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, url: Option<&CefString>, _disposition: WindowOpenDisposition, _gesture: i32) -> i32 {
+        fn on_open_urlfrom_tab(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, url: Option<&CefString>, disposition: WindowOpenDisposition, _gesture: i32) -> i32 {
+            if self.id == "external" { return 0; }
             let url = url.map(CefString::to_string).unwrap_or_default();
             if self.id != "ui" && !page_request_url_allowed(&url) { return 1; }
-            later(0, move |core| { let _ = core.command(&json!({"cmd":"tab.new","url":url})); }); 1
+            let opener = self.id.clone();
+            let identifier = browser.map(|browser| browser.identifier());
+            later(0, move |core| {
+                if !core.current_browser(&opener, identifier) { return; }
+                let foreground = disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
+                let parent = if opener == "glance" { core.model.state.active_tab.as_deref().unwrap_or(&opener) } else { &opener };
+                let parent = parent.to_owned();
+                if let Ok(id) = core.model.new_child_tab(&parent, &url, foreground) {
+                    let _ = core.ensure(&id);
+                    let _ = core.sync();
+                    core.changed();
+                }
+            }); 1
         }
     }
 }
@@ -3874,6 +4045,66 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_save_has_a_maximum_delay_under_continuous_changes() {
+        let mut debounce = SaveDebounce::default();
+        let (first, schedule_maximum) = debounce.changed();
+        assert!(schedule_maximum);
+        let mut stale = first;
+        for _ in 0..10000 {
+            let (generation, schedule_maximum) = debounce.changed();
+            assert!(!schedule_maximum);
+            assert!(!debounce.take(stale, false));
+            stale = generation;
+        }
+        assert!(debounce.take(first, true));
+        assert!(!debounce.take(stale, false));
+        let (next, schedule_maximum) = debounce.changed();
+        assert!(schedule_maximum);
+        assert!(!debounce.take(first, true));
+        assert!(debounce.take(next, true));
+    }
+
+    #[test]
+    fn session_save_keeps_the_quiet_period_before_the_maximum() {
+        let mut debounce = SaveDebounce::default();
+        let (first, _) = debounce.changed();
+        let (second, _) = debounce.changed();
+        assert!(!debounce.take(first, false));
+        assert!(debounce.take(second, false));
+        let (next, schedule_maximum) = debounce.changed();
+        assert!(schedule_maximum);
+        assert!(!debounce.take(first, true));
+        assert!(debounce.take(next, false));
+    }
+
+    #[test]
+    fn resources_are_sampled_only_for_sleep_or_task_manager() {
+        assert!(!sampling_needed(false, false));
+        assert!(sampling_needed(true, false));
+        assert!(sampling_needed(false, true));
+        assert!(sampling_needed(true, true));
+    }
+
+    #[test]
+    fn pending_scroll_capture_cannot_discard_a_woken_or_replaced_browser() {
+        let mut core = Core::new(Model::default(), PathBuf::new());
+        let tab = core.model.state.active_tab.clone().unwrap();
+        core.lifecycle.active_ids.insert(tab.clone(), 7);
+        core.scroll_captures.insert(1, (tab.clone(), 7));
+        core.finish_discard(1, Some([0.0, 1000.0]));
+        assert_eq!(core.model.tab(&tab).unwrap().sleep, SleepState::Live);
+        assert_eq!(core.model.tab(&tab).unwrap().scroll, [0.0; 2]);
+        assert!(core.scroll_captures.is_empty());
+        core.model.tab_mut(&tab).unwrap().sleep = SleepState::Discarded;
+        core.lifecycle.active_ids.insert(tab.clone(), 8);
+        core.scroll_captures.insert(2, (tab.clone(), 7));
+        core.finish_discard(2, Some([0.0, 1000.0]));
+        assert_eq!(core.lifecycle.live_browser_id(&tab), Some(8));
+        assert_eq!(core.model.tab(&tab).unwrap().scroll, [0.0; 2]);
+        assert!(core.scroll_captures.is_empty());
+    }
     #[test]
     fn bridge_restricts_internal_commands_to_their_browser_and_frame() {
         assert!(bridge_allowed("internal.painted", true, true, true, false));

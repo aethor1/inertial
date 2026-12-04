@@ -500,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "creates real topmost desktop windows; run with --ignored on an idle desktop"]
     fn windows_coverage_requires_the_whole_window() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,

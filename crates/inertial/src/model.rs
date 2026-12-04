@@ -76,6 +76,8 @@ pub struct Tab {
     pub muted: bool,
     pub sleep: SleepState,
     pub last_active: u64,
+    #[serde(default)]
+    pub scroll: [f64; 2],
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -456,11 +458,32 @@ impl Model {
             muted: false,
             sleep: SleepState::Discarded,
             last_active: now_ms(),
+            scroll: [0.0; 2],
         });
         if agent {
             self.agent_owned.insert(tab_id.clone());
         }
         tab_id
+    }
+
+    pub fn new_child_tab(
+        &mut self,
+        opener: &str,
+        url: &str,
+        foreground: bool,
+    ) -> Result<String, String> {
+        if is_javascript_url(url) {
+            return Err("javascript: urls are not allowed".into());
+        }
+        let parent = self.tab(opener).ok_or("unknown opener")?;
+        let workspace = parent.workspace.clone();
+        let agent = workspace == AGENTS || self.agent_owned.contains(opener);
+        let id = self.new_tab(url, &workspace, agent);
+        self.tab_mut(&id).unwrap().sleep = SleepState::Live;
+        if foreground && !agent {
+            self.activate(&id)?;
+        }
+        Ok(id)
     }
 
     pub fn open_launch_urls(&mut self, urls: &[String]) {
@@ -641,6 +664,35 @@ impl Model {
                 self.activate(&id)?;
             }
             "tab.activate" => self.activate(string(request, "id")?)?,
+            "essential.open" => {
+                let url = self
+                    .state
+                    .essentials
+                    .iter()
+                    .find(|essential| Some(essential.id.as_str()) == request["id"].as_str())
+                    .ok_or("unknown essential")?
+                    .url
+                    .clone();
+                let existing = self
+                    .state
+                    .tabs
+                    .iter()
+                    .filter(|tab| {
+                        tab.url == url
+                            && !self.agent_owned.contains(&tab.id)
+                            && tab.workspace != AGENTS
+                            && self.state.workspaces.iter().any(|w| w.id == tab.workspace)
+                    })
+                    .max_by_key(|tab| tab.workspace == self.state.active_workspace)
+                    .map(|tab| tab.id.clone());
+                let id = existing.unwrap_or_else(|| {
+                    let workspace = self.state.active_workspace.clone();
+                    let id = self.new_tab(&url, &workspace, false);
+                    self.tab_mut(&id).unwrap().sleep = SleepState::Live;
+                    id
+                });
+                self.activate(&id)?;
+            }
             "tab.close" => self.close_tab(string(request, "id")?)?,
             "tab.reopen" => self.reopen()?,
             "tab.pin" => {
@@ -712,6 +764,7 @@ impl Model {
                 let url = nav_url(request, "url")?.to_string();
                 let tab = self.tab_mut(string(request, "id")?).ok_or("unknown tab")?;
                 tab.url = url;
+                tab.scroll = [0.0; 2];
                 tab.loading = true;
             }
             "tab.sleep" | "tab.wake" | "nav.back" | "nav.forward" | "nav.reload" => {
@@ -859,9 +912,7 @@ impl Model {
                         let valid_parent = parent_id != id
                             && !has_children
                             && self.state.folders.iter().any(|f| {
-                                &f.id == parent_id
-                                    && f.workspace == workspace
-                                    && f.parent.is_none()
+                                &f.id == parent_id && f.workspace == workspace && f.parent.is_none()
                             });
                         if !valid_parent {
                             return Err("folders support one nesting level".into());
@@ -1072,6 +1123,124 @@ fn validate_theme(theme: &Theme) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_tabs_inherit_ownership_and_workspace() {
+        let mut model = Model::default();
+        let active = model.state.active_tab.clone().unwrap();
+        let agent = model.new_tab("https://example.com", "home", true);
+        let child = model.new_child_tab(&agent, "about:blank", true).unwrap();
+        let grandchild = model.new_child_tab(&child, "about:blank", true).unwrap();
+        for id in [&child, &grandchild] {
+            assert!(model.agent_owned.contains(id));
+            assert_eq!(model.tab(id).unwrap().workspace, AGENTS);
+            assert_eq!(model.tab(id).unwrap().sleep, SleepState::Live);
+        }
+        assert_eq!(model.state.active_tab.as_ref(), Some(&active));
+        assert_eq!(model.state.active_workspace, "home");
+        let background = model.new_child_tab(&active, "about:blank", false).unwrap();
+        assert_eq!(model.state.active_tab.as_ref(), Some(&active));
+        assert!(!model.agent_owned.contains(&background));
+        let foreground = model.new_child_tab(&active, "about:blank", true).unwrap();
+        assert_eq!(model.state.active_tab.as_ref(), Some(&foreground));
+        assert_eq!(model.tab(&foreground).unwrap().workspace, "home");
+        assert!(model.new_child_tab("missing", "about:blank", true).is_err());
+        assert!(model
+            .new_child_tab(&active, "javascript:alert(1)", true)
+            .is_err());
+    }
+
+    #[test]
+    fn child_tabs_keep_agent_ownership_even_outside_agents_workspace() {
+        let mut model = Model::default();
+        let active = model.state.active_tab.clone();
+        let parent = model.new_tab("about:blank", "home", false);
+        model.agent_owned.insert(parent.clone());
+        let child = model.new_child_tab(&parent, "about:blank", true).unwrap();
+        assert!(model.agent_owned.contains(&child));
+        assert_eq!(model.tab(&child).unwrap().workspace, AGENTS);
+        assert_eq!(model.state.active_tab, active);
+    }
+
+    #[test]
+    fn essential_lookup_skips_agent_and_missing_workspaces() {
+        let mut model = Model::default();
+        let url = "https://example.com";
+        model.state.essentials.push(Essential {
+            id: "essential".into(),
+            url: url.into(),
+            title: "Example".into(),
+            favicon: String::new(),
+        });
+        let agent = model.new_tab(url, "home", true);
+        let hidden = model.new_tab(url, "missing", false);
+        let owned = model.new_tab(url, "home", false);
+        model.agent_owned.insert(owned);
+        model
+            .command(&json!({"cmd":"essential.open","id":"essential"}))
+            .unwrap();
+        let opened = model.state.active_tab.clone().unwrap();
+        assert_ne!(opened, agent);
+        assert_ne!(opened, hidden);
+        assert!(!model.agent_owned.contains(&opened));
+        assert_eq!(model.tab(&opened).unwrap().workspace, "home");
+        let count = model.state.tabs.len();
+        model
+            .command(&json!({"cmd":"essential.open","id":"essential"}))
+            .unwrap();
+        assert_eq!(model.state.active_tab.as_ref(), Some(&opened));
+        assert_eq!(model.state.tabs.len(), count);
+    }
+
+    #[test]
+    fn essential_lookup_prefers_active_workspace_and_reuses_other_visible_tabs() {
+        let mut model = Model::default();
+        let home = model.state.active_tab.clone().unwrap();
+        let url = model.tab(&home).unwrap().url.clone();
+        model.state.essentials.push(Essential {
+            id: "essential".into(),
+            url: url.clone(),
+            title: String::new(),
+            favicon: String::new(),
+        });
+        model
+            .command(&json!({"cmd":"workspace.create","name":"Other"}))
+            .unwrap();
+        let other_workspace = model.state.active_workspace.clone();
+        let other = model.new_tab(&url, &other_workspace, false);
+        model
+            .command(&json!({"cmd":"essential.open","id":"essential"}))
+            .unwrap();
+        assert_eq!(model.state.active_tab.as_ref(), Some(&other));
+        model.close_tab(&other).unwrap();
+        model
+            .command(&json!({"cmd":"essential.open","id":"essential"}))
+            .unwrap();
+        assert_eq!(model.state.active_tab.as_ref(), Some(&home));
+        assert_eq!(model.state.active_workspace, "home");
+    }
+
+    #[test]
+    fn scroll_position_survives_session_restore_and_defaults_for_old_sessions() {
+        let dir = std::env::temp_dir().join(id("inertial-scroll-test"));
+        let mut model = Model::default();
+        let tab = model.state.active_tab.clone().unwrap();
+        model.tab_mut(&tab).unwrap().scroll = [12.5, 2468.0];
+        model.save(&dir).unwrap();
+        let restored = Model::load(&dir);
+        assert_eq!(restored.tab(&tab).unwrap().scroll, [12.5, 2468.0]);
+        let mut value = serde_json::to_value(model.tab(&tab).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("scroll");
+        assert_eq!(
+            serde_json::from_value::<Tab>(value).unwrap().scroll,
+            [0.0; 2]
+        );
+        model
+            .command(&json!({"cmd":"nav.go","id":tab,"url":"https://example.com"}))
+            .unwrap();
+        assert_eq!(model.tab(&tab).unwrap().scroll, [0.0; 2]);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn javascript_urls_are_rejected() {
@@ -1415,7 +1584,9 @@ mod tests {
 
         let second = model.new_tab("https://reopen.example", "home", false);
         model.activate(&second).unwrap();
-        model.command(&json!({"cmd":"tab.close","id":second})).unwrap();
+        model
+            .command(&json!({"cmd":"tab.close","id":second}))
+            .unwrap();
         assert!(model.tab(&second).is_none());
         model.command(&json!({"cmd":"tab.reopen"})).unwrap();
         assert_eq!(model.state.active_tab.as_deref(), Some(second.as_str()));
