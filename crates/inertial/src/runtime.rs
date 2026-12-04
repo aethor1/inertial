@@ -2628,9 +2628,9 @@ impl Core {
                 timeout_ms: if request.cmd == "waitFor" {
                     remaining.saturating_add(1000)
                 } else {
-                    14000
+                    remaining.clamp(1, 14000)
                 },
-                retry: if request.cmd == "waitFor" {
+                retry: if matches!(request.cmd.as_str(), "see" | "eval" | "click" | "type" | "scroll" | "waitFor") {
                     Some((retry, deadline, generation))
                 } else {
                     None
@@ -2878,7 +2878,7 @@ wrap_dev_tools_message_observer! {
                     return;
                 }
                 if let Some(pending) = core.pending.remove(&id) {
-                    if success == 0 && navigation_context_lost(&result) {
+                    if success == 0 && (no_execution_context(&result) || (pending.kind == "waitFor" && navigation_context_lost(&result))) {
                         if let Some((request, deadline, generation)) = pending.retry.as_ref() {
                             if std::time::Instant::now() < *deadline {
                                 let request = request.clone(); let deadline = *deadline; let generation = *generation; let reply = pending.reply.clone();
@@ -2954,6 +2954,13 @@ fn log_line(data: &Path, line: &str) {
 
 const BRIDGE_HOOKS: &str = "(()=>{if(typeof window.cefQuery!=='function'||window.inertial)return;const l=new Map();window.inertial={send(m){return new Promise((res,rej)=>{window.cefQuery({request:JSON.stringify(m),onSuccess:t=>res(t?JSON.parse(t):null),onFailure:(c,e)=>rej(new Error(e||String(c)))})}).catch(e=>{console.warn('inertial',m&&m.cmd,e.message);return null})},on(e,h){if(typeof h!=='function')return()=>{};if(!l.has(e))l.set(e,new Set());l.get(e).add(h);return()=>l.get(e).delete(h)}};window.__inertialEmit=(e,d)=>{for(const h of l.get(e)||[]){try{h(d)}catch(err){console.error(err)}}};window.inertial.on('focusUrl',()=>document.getElementById('url-bar-btn')?.click())})()";
 
+fn no_execution_context(result: &Value) -> bool {
+    result["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("cannot find default execution context")
+}
 fn navigation_context_lost(result: &Value) -> bool {
     let message = result["message"]
         .as_str()
@@ -4388,6 +4395,12 @@ mod tests {
         ));
         assert!(!navigation_context_lost(
             &json!({"exceptionDetails":{"text":"ReferenceError"}})
+        ));
+        assert!(no_execution_context(
+            &json!({"code":-32000,"message":"Cannot find default execution context"})
+        ));
+        assert!(!no_execution_context(
+            &json!({"code":-32000,"message":"Execution context was destroyed during navigation"})
         ));
     }
     #[test]

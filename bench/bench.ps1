@@ -2,7 +2,7 @@
 param(
     [ValidateSet('Inertial', 'Chrome', 'Edge')][string[]]$Targets = @('Inertial', 'Chrome', 'Edge'),
     [ValidatePattern('^(All|[1-9][0-9]*)$')][string[]]$Tabs = @('10', '50', '150'),
-    [string]$UrlFile = (Join-Path $PSScriptRoot 'urls.txt'),
+    [string]$UrlFile,
     [ValidateRange(1, 100)][int]$StartRuns = 3,
     [ValidateRange(0, 86400)][double]$SettleSeconds,
     [ValidateRange(1, 86400)][double]$IdleSeconds = 60,
@@ -18,6 +18,7 @@ $ErrorActionPreference = 'Stop'
 $customSettle = $PSBoundParameters.ContainsKey('SettleSeconds')
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 $utf8 = New-Object Text.UTF8Encoding($false)
+if (-not $UrlFile) { $UrlFile = Join-Path $PSScriptRoot 'urls.txt' }
 $urlsPath = (Resolve-Path -LiteralPath $UrlFile).ProviderPath
 $defaultUrls = $urlsPath -eq (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'urls.txt')).ProviderPath
 $urls = @(Get-Content -LiteralPath $urlsPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
@@ -416,10 +417,13 @@ function Wake-InertialTabs($Launch) {
         catch { if ($deadline.Elapsed.TotalSeconds -ge 60) { throw }; Start-Sleep -Milliseconds 250 }
     } while ($true)
     if ($tabList.Count -ne $Launch.Pages.Count) { throw "Seeded $($Launch.Pages.Count) tabs but CLI returned $($tabList.Count)." }
+    $failed = 0
     foreach ($tab in $tabList) {
         if ($tab.workspace -ne 'bench' -or $tab.id -notmatch '^bench-\d+$') { throw 'Session did not load into the normal benchmark workspace.' }
-        $null = Invoke-InertialCli $Launch @('eval', '--tab', [string]$tab.id, '1', '--json')
+        try { $null = Invoke-InertialCli $Launch @('eval', '--tab', [string]$tab.id, '1', '--json') }
+        catch { $failed++; Write-Warning "wake $($tab.id) failed: $($_.Exception.Message)" }
     }
+    $failed
 }
 
 function Wait-Idle($Launch, [double]$Seconds) {
@@ -524,7 +528,10 @@ $executables = @{
     Chrome = Find-Browser 'Chrome' $ChromeExe
     Edge = Find-Browser 'Edge' $EdgeExe
 }
-if (-not $InertialCli -and $executables.Inertial) { $InertialCli = Join-Path (Split-Path -Parent $executables.Inertial) 'inertial.exe' }
+if (-not $InertialCli -and $executables.Inertial) {
+    $dir = Split-Path -Parent $executables.Inertial
+    $InertialCli = @((Join-Path $dir 'bin\inertial.exe'), (Join-Path $dir 'inertial.exe')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
 $InertialCli = Resolve-Executable $InertialCli
 $date = Get-Date
 $resultsDir = Join-Path $PSScriptRoot 'results'
@@ -602,11 +609,12 @@ foreach ($name in $Targets) {
             $launch = New-Launch $name $exe @($urls | Select-Object -First $count)
             Start-Launch $launch
             $null = Wait-Window $launch
-            if ($name -eq 'Inertial') { Wake-InertialTabs $launch }
+            $wakeNote = ''
+            if ($name -eq 'Inertial') { $wakeNote = "; wake failures=$(Wake-InertialTabs $launch)" }
             elseif ($launch.PendingBatches.Count) { Open-RemainingPages $launch }
             Wait-Idle $launch $settle
             $metrics = Measure-Launch $launch
-            Add-Row $name $case $null $metrics "settle=$($settle)s"
+            Add-Row $name $case $null $metrics "settle=$($settle)s$wakeNote"
             if ($name -eq 'Inertial') {
                 $case = "$count tabs + sleep settle"
                 Write-Host "$name $case; extra settle=$($SleepSettleSeconds)s; idle=$($IdleSeconds)s" -ForegroundColor Cyan
