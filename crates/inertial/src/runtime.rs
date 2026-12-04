@@ -2622,7 +2622,7 @@ impl Core {
                 timeout_ms: if request.cmd == "waitFor" {
                     remaining.saturating_add(1000)
                 } else {
-                    14000
+                    remaining.clamp(1, 14000)
                 },
                 retry: if matches!(request.cmd.as_str(), "see" | "eval" | "click" | "type" | "scroll" | "waitFor") {
                     Some((retry, deadline, generation))
