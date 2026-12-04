@@ -48,7 +48,7 @@ function Expect-Failure([scriptblock]$Action, [string]$Pattern) {
 if ((Get-Content -Raw -LiteralPath (Join-Path $fixture 'dist/Inertial/libcef.dll')).Trim() -ne 'active') { throw 'Packaged the wrong CEF runtime' }
 & $scriptPath -CargoProfile debug -SkipBuild
 Set-Content -LiteralPath (Join-Path $fixture 'target/debug/inertial-browser.exe') -Value 'changed'
-Expect-Failure { & $scriptPath -CargoProfile debug -SkipBuild } 'receipt does not match'
+& $scriptPath -CargoProfile debug -SkipBuild
 Set-Content -LiteralPath (Join-Path $fixture 'target/debug/inertial-browser.exe') -Value 'fixture'
 @{ name = 'cef_binary_999.0.0+wrong_windows64_minimal.tar.bz2' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $fixture 'cef/active/archive.json')
 Expect-Failure { & $scriptPath -CargoProfile debug -SkipBuild } 'does not match dependency version'

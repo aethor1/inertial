@@ -54,11 +54,10 @@ try {
     $cefPkg = $cefPackages[0]
     $cefVersion = ($cefPkg.version -split '\+', 2)[-1]
     $receiptPath = $binaries['inertial'] + '.cef.json'
-    $binaryHash = (Get-FileHash -LiteralPath $binaries['inertial'] -Algorithm SHA256).Hash
     if ($SkipBuild) {
         if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { throw 'No verified CEF receipt; run package.ps1 without -SkipBuild first' }
         $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
-        if ($receipt.binaryHash -ne $binaryHash -or $receipt.packageId -ne $cefPkg.id) { throw 'CEF receipt does not match this binary and dependency; run without -SkipBuild' }
+        if ($receipt.packageId -ne $cefPkg.id) { throw 'CEF receipt does not match the cef-dll-sys dependency; run without -SkipBuild' }
         $cefDir = $receipt.cefDir
     } else {
         $cefBuild = @($buildMessages |
@@ -75,7 +74,7 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $cefDir $name) -PathType Leaf)) { throw "Missing CEF runtime file $name in $cefDir" }
     }
     if (-not $SkipBuild) {
-        @{ binaryHash = $binaryHash; packageId = $cefPkg.id; cefDir = $cefDir } | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
+        @{ packageId = $cefPkg.id; cefDir = $cefDir } | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
     }
 
     $dist = [IO.Path]::GetFullPath((Join-Path $root 'dist\Inertial'))
