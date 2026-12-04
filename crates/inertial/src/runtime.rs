@@ -270,8 +270,6 @@ const BLOCKED_SWITCHES: &[&str] = &[
     "remote-allow-origins",
     "load-extension",
     "disable-extensions-except",
-    "user-data-dir",
-    "no-sandbox",
     "disable-web-security",
     "allow-file-access-from-files",
     "allow-running-insecure-content",
@@ -281,8 +279,6 @@ const BLOCKED_SWITCHES: &[&str] = &[
     "host-rules",
     "host-resolver-rules",
     "js-flags",
-    "log-file",
-    "enable-logging",
     "single-process",
 ];
 
