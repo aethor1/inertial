@@ -3548,7 +3548,8 @@ wrap_life_span_handler! {
                 }
                 core.page_signals.retain(|(browser, _, _)| *browser != identifier);
                 core.clear_taskmgr_subscribers(identifier, None);
-                let confirmed_close = core.confirmed_tab_closes.remove(&identifier);
+                let confirmed_close = core.confirmed_tab_closes.remove(&identifier)
+                    | core.pending_tab_closes.remove(&id);
                 let tab_wants_live = !confirmed_close
                     && core
                         .model
