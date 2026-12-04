@@ -4789,6 +4789,7 @@ mod tests {
     #[test]
     fn graceful_close_defers_removal_and_orders_window_close_tabs() {
         let mut core = Core::new(Model::default(), PathBuf::new());
+        core.ready = true;
         let active = core.model.state.active_tab.clone().unwrap();
         let dirty = core.model.new_tab("https://dirty.example", "home", false);
         let plain = core.model.new_tab("https://plain.example", "home", false);
