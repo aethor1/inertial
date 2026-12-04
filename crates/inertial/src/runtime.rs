@@ -1,7 +1,7 @@
 use crate::{
     agent, agent_scripts, extensions, launch,
     model::Model,
-    pages, platform, scheme,
+    pages, platform, resources, scheme,
     sleep_hooks::{self, SleepHost},
     watchers::ModsWatcher,
 };
@@ -28,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 thread_local! { static CORE: RefCell<Option<Core>> = const { RefCell::new(None) }; }
 static ROUTER: OnceLock<Arc<BrowserSideRouter>> = OnceLock::new();
 static STOPPED: AtomicBool = AtomicBool::new(false);
+static VISIBILITY_PENDING: AtomicBool = AtomicBool::new(false);
 static NET: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Default::default);
 
 type Job = Box<dyn FnOnce(&mut Core) + Send>;
@@ -60,6 +61,43 @@ fn later(delay: i64, job: impl FnOnce(&mut Core) + Send + 'static) {
         post_task(ThreadId::UI, Some(&mut task));
     } else {
         post_delayed_task(ThreadId::UI, Some(&mut task), delay);
+    }
+}
+
+unsafe extern "system" fn visibility_event(
+    _hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
+    event: u32,
+    window: windows_sys::Win32::Foundation::HWND,
+    object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if !matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
+    ) && (object != OBJID_WINDOW
+        || window.is_null()
+        || !matches!(
+            event,
+            EVENT_OBJECT_DESTROY
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_REORDER
+                | EVENT_OBJECT_LOCATIONCHANGE
+                | EVENT_OBJECT_CLOAKED
+                | EVENT_OBJECT_UNCLOAKED
+        )
+        || (event != EVENT_OBJECT_DESTROY && GetAncestor(window, GA_ROOT) != window))
+    {
+        return;
+    }
+    if !VISIBILITY_PENDING.swap(true, Ordering::AcqRel) {
+        later(100, |core| {
+            VISIBILITY_PENDING.store(false, Ordering::Release);
+            core.update_window_visibility();
+        });
     }
 }
 
@@ -497,7 +535,15 @@ struct Core {
     history: History,
     history_writable: bool,
     history_dirty: bool,
-    sampler: Option<Sampler>,
+    sampler: Option<resources::Sampler>,
+    sleep_tick: resources::SleepTick,
+    sleep_generation: u64,
+    sleep_delay: i64,
+    idle_system: resources::IdleSystem,
+    sleeping_pids: HashSet<u32>,
+    visibility_watcher: Option<resources::VisibilityWatcher>,
+    window_covered: bool,
+    view_hidden: HashMap<String, (bool, bool)>,
     sampler_thread: Option<std::thread::JoinHandle<()>>,
     sample_jobs: Vec<SampleJob>,
     pids: HashMap<String, u32>,
@@ -515,6 +561,14 @@ impl Core {
             history_writable: false,
             history_dirty: false,
             sampler: None,
+            sleep_tick: resources::SleepTick::new(Instant::now()),
+            sleep_generation: 0,
+            sleep_delay: 15000,
+            idle_system: resources::IdleSystem::default(),
+            sleeping_pids: HashSet::new(),
+            visibility_watcher: None,
+            window_covered: false,
+            view_hidden: HashMap::new(),
             sampler_thread: None,
             sample_jobs: Vec::new(),
             pids: HashMap::new(),
@@ -569,6 +623,12 @@ impl Core {
         let mut frames: Vec<_> = self
             .ui
             .as_ref()
+            .filter(|_| {
+                !self
+                    .view_hidden
+                    .get("ui")
+                    .is_some_and(|(hidden, _)| *hidden)
+            })
             .and_then(|v| v.browser())
             .and_then(|b| b.main_frame())
             .into_iter()
@@ -668,6 +728,13 @@ impl Core {
         items.len() != before
     }
     fn changed(&mut self) {
+        self.sleep_tick.changed(Instant::now());
+        if self.ready && self.sleep_delay != 15000 {
+            self.sleep_delay = 15000;
+            self.schedule_sleep();
+        }
+        self.reconcile_priorities();
+        self.update_view_visibility();
         if !self.state_pending {
             self.state_pending = true;
             later(16, |core| {
@@ -784,7 +851,9 @@ impl Core {
         self.create_browser_at(id, &url)
     }
     fn close_content(&mut self, id: &str) {
+        self.restore_priority(id);
         self.pids.remove(id);
+        self.view_hidden.remove(id);
         if let Some(identifier) = self.lifecycle.begin_close(id) {
             if let Some(entry) = self
                 .content
@@ -879,9 +948,6 @@ impl Core {
                     .map(|d| d.device_scale_factor())
                     .unwrap_or(1.0),
             );
-            if let Some(host) = entry.browser.host() {
-                host.was_hidden((index.is_none() && !self.model.agent_owned.contains(id)) as i32);
-            }
         }
         if self.model.state.glance.is_some() {
             self.ensure("glance")?;
@@ -909,7 +975,139 @@ impl Core {
         } else {
             self.close_content("glance");
         }
+        self.update_view_visibility();
+        self.reconcile_priorities();
         Ok(())
+    }
+    fn reconcile_priorities(&mut self) {
+        let desired = resources::sleeping_pids(&self.model, &self.pids);
+        let known: HashSet<_> = self.pids.values().copied().collect();
+        let changed: Vec<_> = self
+            .sleeping_pids
+            .symmetric_difference(&desired)
+            .copied()
+            .collect();
+        for pid in changed {
+            let sleeping = desired.contains(&pid);
+            if !known.contains(&pid) {
+                self.sleeping_pids.remove(&pid);
+            } else if resources::set_process_sleeping(pid, sleeping).is_ok() {
+                if sleeping {
+                    self.sleeping_pids.insert(pid);
+                } else {
+                    self.sleeping_pids.remove(&pid);
+                }
+            }
+        }
+    }
+    fn restore_priority(&mut self, id: &str) {
+        if let Some(&pid) = self.pids.get(id) {
+            if self.sleeping_pids.contains(&pid)
+                && resources::set_process_sleeping(pid, false).is_ok()
+            {
+                self.sleeping_pids.remove(&pid);
+            }
+        }
+    }
+    fn media_running(&self, id: &str, browser: &Browser) -> bool {
+        self.model.tab(id).is_some_and(|tab| tab.audible)
+            || self.model.capturing.contains(id)
+            || self.page_signals.iter().any(|(identifier, _, signal)| {
+                *identifier == browser.identifier() && signal == "internal.audible"
+            })
+    }
+    fn update_window_visibility(&mut self) {
+        if self.closing {
+            return;
+        }
+        let covered = self
+            .window
+            .as_ref()
+            .is_some_and(|window| resources::window_covered(window.window_handle().0.cast()));
+        if covered != self.window_covered {
+            self.window_covered = covered;
+            self.sleep_tick.changed(Instant::now());
+            if self.ready && self.sleep_delay != 15000 {
+                self.sleep_delay = 15000;
+                self.schedule_sleep();
+            }
+            self.update_view_visibility();
+            if !covered {
+                self.emit("state", &serde_json::to_value(&self.model.state).unwrap());
+                self.emit("power", &self.power);
+                self.emit("mods", &self.mods);
+            }
+        }
+    }
+    fn update_view_visibility(&mut self) {
+        if self.closing {
+            return;
+        }
+        let mut views: Vec<_> = self
+            .content
+            .iter()
+            .filter(|(_, entry)| {
+                !self
+                    .lifecycle
+                    .is_closing_browser(entry.browser.identifier())
+            })
+            .map(|(id, entry)| (id.clone(), entry.browser.clone()))
+            .collect();
+        if let Some(browser) = self.ui.as_ref().and_then(|view| view.browser()) {
+            views.push(("ui".into(), browser));
+        }
+        for (id, browser) in views {
+            let visible = id == "ui"
+                || (id == "glance" && self.model.state.glance.is_some())
+                || self.model.state.active_tab.as_deref() == Some(&id)
+                || self
+                    .model
+                    .state
+                    .split
+                    .as_ref()
+                    .is_some_and(|split| split.tab_ids.contains(&id));
+            let hidden = resources::hidden(
+                visible,
+                self.window_covered,
+                self.media_running(&id, &browser),
+                self.model.agent_owned.contains(&id),
+            );
+            let native_visible = visible && !hidden;
+            if self.view_hidden.get(&id) == Some(&(hidden, native_visible)) {
+                continue;
+            }
+            if let Some(host) = browser.host() {
+                if id == "ui" {
+                    if hidden
+                        || self
+                            .view_hidden
+                            .get(&id)
+                            .is_some_and(|(was_hidden, _)| *was_hidden)
+                    {
+                        let message = serde_json::to_vec(&json!({"id":1,"method":"Page.setWebLifecycleState","params":{"state":if hidden {"frozen"} else {"active"}}})).unwrap();
+                        if host.send_dev_tools_message(Some(&message)) == 0 {
+                            continue;
+                        }
+                    }
+                    if let Some(view) = &self.ui {
+                        view.set_visible(!hidden as i32);
+                    }
+                } else {
+                    unsafe {
+                        ShowWindow(
+                            host.window_handle().0.cast(),
+                            if native_visible {
+                                SW_SHOWNOACTIVATE
+                            } else {
+                                SW_HIDE
+                            },
+                        );
+                    }
+                }
+                host.was_hidden(hidden as i32);
+                self.view_hidden.insert(id, (hidden, native_visible));
+            }
+        }
     }
     fn bridge_command(
         &mut self,
@@ -1026,8 +1224,11 @@ impl Core {
             "internal.audible" | "internal.form" => {
                 let on = value["on"].as_bool().unwrap_or(false);
                 if cmd == "internal.audible" {
-                    let tab = self.model.tab_mut(&id).ok_or("unknown tab")?;
-                    tab.audible = on;
+                    if let Some(tab) = self.model.tab_mut(&id) {
+                        tab.audible = on;
+                    } else if id != "glance" {
+                        return Err("unknown tab".into());
+                    }
                 } else if on {
                     self.model.unsaved.insert(id.clone());
                 } else {
@@ -1270,13 +1471,13 @@ impl Core {
         self.changed();
         Ok(json!({}))
     }
-    fn with_sample(&mut self, job: SampleJob) {
+    fn with_sample(&mut self, gpu: bool, job: SampleJob) -> bool {
         if self.closing || !self.ready {
-            return;
+            return false;
         }
         self.sample_jobs.push(job);
         if self.sample_jobs.len() > 1 {
-            return;
+            return true;
         }
         let sampler = self.sampler.take();
         let root = std::process::id();
@@ -1289,7 +1490,7 @@ impl Core {
                     .chain(children.iter().map(|(pid, _)| *pid))
                     .collect();
                 let samples = sampler
-                    .sample(&pids)
+                    .sample(&pids, gpu)
                     .into_iter()
                     .map(|sample| (sample.pid, sample))
                     .collect();
@@ -1312,8 +1513,14 @@ impl Core {
                 });
             });
         match spawned {
-            Ok(thread) => self.sampler_thread = Some(thread),
-            Err(_) => self.sample_jobs.clear(),
+            Ok(thread) => {
+                self.sampler_thread = Some(thread);
+                true
+            }
+            Err(_) => {
+                self.sample_jobs.clear();
+                false
+            }
         }
     }
     fn net_rates(&mut self) -> HashMap<String, (u64, u64)> {
@@ -1372,13 +1579,26 @@ impl Core {
         if self.closing {
             return;
         }
-        self.with_sample(Box::new(|core, metrics| core.run_policy(metrics)));
+        let gpu = self.sleep_tick.sample_gpu();
+        if !self.with_sample(
+            gpu,
+            Box::new(|core, metrics| {
+                core.run_policy(metrics);
+                let idle = core.idle_system.sample() && metrics.system.mem_load_pct < 80;
+                core.sleep_delay = core.sleep_tick.delay_ms(Instant::now(), idle);
+                core.schedule_sleep();
+            }),
+        ) {
+            self.sleep_delay = 15000;
+            self.schedule_sleep();
+        }
     }
     fn schedule_sleep(&mut self) {
-        later(15000, |core| {
-            if !core.closing {
+        self.sleep_generation += 1;
+        let generation = self.sleep_generation;
+        later(self.sleep_delay, move |core| {
+            if !core.closing && generation == core.sleep_generation {
                 core.sleep_tick();
-                core.schedule_sleep();
             }
         });
     }
@@ -1512,6 +1732,11 @@ impl Core {
             eprintln!("agent pipe: {error}");
         }
         self.schedule_sleep();
+        match resources::VisibilityWatcher::start(Some(visibility_event)) {
+            Ok(watcher) => self.visibility_watcher = Some(watcher),
+            Err(error) => eprintln!("visibility notifications: {error}"),
+        }
+        self.update_window_visibility();
         match platform::watch_low_memory(|| later(0, |core| core.sleep_tick())) {
             Ok(watcher) => self.memory_watcher = Some(watcher),
             Err(error) => eprintln!("memory notifications: {error}"),
@@ -1573,6 +1798,7 @@ impl Core {
         self.mods_watcher.take();
         self.power_notifications.take();
         self.memory_watcher.take();
+        self.visibility_watcher.take();
         if let Some(thread) = self.sampler_thread.take() {
             let _ = thread.join();
         }
@@ -1681,6 +1907,7 @@ impl Core {
         }
         let power = platform::power();
         if power != self.power {
+            self.sleep_tick.changed(Instant::now());
             self.power = power;
             self.emit("power", &self.power);
             self.sleep_tick();
@@ -1701,12 +1928,18 @@ impl Core {
         later(1000, move |core| core.taskmgr_tick(generation));
     }
     fn emit_taskmgr(&mut self) {
-        self.with_sample(Box::new(|core, metrics| {
-            if core.taskmgr && !core.closing {
-                let snapshot = core.task_snapshot(metrics);
-                core.emit("taskmgr", &snapshot);
-            }
-        }));
+        if self.window_covered {
+            return;
+        }
+        self.with_sample(
+            true,
+            Box::new(|core, metrics| {
+                if core.taskmgr && !core.closing {
+                    let snapshot = core.task_snapshot(metrics);
+                    core.emit("taskmgr", &snapshot);
+                }
+            }),
+        );
     }
     fn task_snapshot(&self, metrics: &Metrics) -> Value {
         task_snapshot(
@@ -1823,10 +2056,13 @@ impl Core {
                 }
                 "taskmgr" => {
                     let reply = reply_slot.take().unwrap();
-                    self.with_sample(Box::new(move |core, metrics| {
-                        let snap = core.task_snapshot(metrics);
-                        reply.send(core, AgentResponse::success(snap));
-                    }));
+                    self.with_sample(
+                        true,
+                        Box::new(move |core, metrics| {
+                            let snap = core.task_snapshot(metrics);
+                            reply.send(core, AgentResponse::success(snap));
+                        }),
+                    );
                     return Ok(None);
                 }
                 "quit" => {
@@ -2080,8 +2316,21 @@ impl SleepHost for Core {
         &mut self.model
     }
     fn set_hidden(&mut self, id: &str, hidden: bool) -> Result<(), String> {
+        if !hidden {
+            self.restore_priority(id);
+        }
+        let media = self
+            .browser(id)
+            .is_some_and(|browser| self.media_running(id, &browser));
+        let hidden = resources::hidden(
+            !hidden,
+            self.window_covered,
+            media,
+            self.model.agent_owned.contains(id),
+        );
         if let Some(host) = self.browser(id).and_then(|b| b.host()) {
             host.was_hidden(hidden as i32);
+            self.view_hidden.remove(id);
         }
         Ok(())
     }
@@ -2307,9 +2556,6 @@ fn position(entry: &Content, bounds: Option<&Rect>, scale: f32) {
                     (rect.height.max(1) as f32 * scale).round() as i32,
                     SWP_NOACTIVATE,
                 );
-                ShowWindow(window, SW_SHOWNOACTIVATE);
-            } else {
-                ShowWindow(window, SW_HIDE);
             }
         }
     }
@@ -2423,9 +2669,9 @@ wrap_app! {
         fn on_before_command_line_processing(&self, _process: Option<&CefString>, command: Option<&mut CommandLine>) {
             if let Some(command) = command {
                 // shortcut: CEF 158 actor UI dereferences missing tab metadata, remove GlicActorUi after the upstream child-browser fix
-                command.append_switch_with_value(Some(&CefString::from("disable-features")), Some(&CefString::from("Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,GlicActorUi")));
+                command.append_switch_with_value(Some(&CefString::from("disable-features")), Some(&CefString::from("Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,GlicActorUi,SpareRendererForSitePerProcess,BackForwardCache,UseEcoQoSForBackgroundProcess")));
                 command.append_switch(Some(&CefString::from("disable-background-networking")));
-                command.append_switch_with_value(Some(&CefString::from("enable-features")), Some(&CefString::from("IntensiveWakeUpThrottling,BackForwardCache")));
+                command.append_switch_with_value(Some(&CefString::from("enable-features")), Some(&CefString::from("IntensiveWakeUpThrottling")));
                 command.append_switch(Some(&CefString::from("process-per-site")));
                 let extensions = self.extensions.lock().unwrap();
                 if !extensions.is_empty() { command.append_switch_with_value(Some(&CefString::from("load-extension")), Some(&CefString::from(extensions.join(",").as_str()))); }
@@ -2584,7 +2830,7 @@ wrap_client! {
                     } else {
                         core.current_browser(&id, identifier)
                     };
-                    if valid { core.pids.insert(id, pid); }
+                    if valid { if core.pids.get(&id) != Some(&pid) { core.restore_priority(&id); } core.pids.insert(id, pid); core.reconcile_priorities(); }
                 });
                 return 1;
             }
@@ -2875,6 +3121,8 @@ wrap_display_handler! {
                 if handle_media_access(core, &id, video != 0 || audio != 0) {
                     core.changed();
                 }
+                core.reconcile_priorities();
+                core.update_view_visibility();
             });
         }
         fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, urls: Option<&mut CefStringList>) {

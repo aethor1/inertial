@@ -7,6 +7,7 @@ mod launch;
 mod model;
 mod pages;
 mod platform;
+mod resources;
 mod runtime;
 mod scheme;
 mod sleep_hooks;
