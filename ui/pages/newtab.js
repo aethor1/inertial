@@ -17,8 +17,13 @@ function resolveTarget(raw) {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(q) || /^(about|inertial|file):/i.test(q)) {
     return q;
   }
-  if (!/\s/.test(q) && (/^localhost([:/?#]|$)/i.test(q) || q.includes("."))) {
-    return "https://" + q;
+  if (!/\s/.test(q)) {
+    if (/^(localhost|\d{1,3}(\.\d{1,3}){3}|\[[0-9a-f:]+\])(:\d+)?([/?#].*)?$/i.test(q)) {
+      return "http://" + q;
+    }
+    if (/^([a-z0-9-]+\.)+[a-z][a-z0-9-]*[a-z](:\d+)?([/?#].*)?$/i.test(q)) {
+      return "https://" + q;
+    }
   }
   return "https://www.google.com/search?q=" + encodeURIComponent(q);
 }
@@ -105,11 +110,12 @@ searchForm.addEventListener("submit", (ev) => {
   ev.preventDefault();
   const url = resolveTarget(searchInput.value);
   if (!url) return;
-  inertial.send({
-    cmd: "nav.go",
-    id: currentState ? currentState.activeTab : null,
-    url
-  });
+  const id = currentState ? currentState.activeTab : null;
+  if (id == null) {
+    inertial.send({ cmd: "tab.new", url });
+  } else {
+    inertial.send({ cmd: "nav.go", id, url });
+  }
 });
 
 if (typeof inertial.on === "function") {

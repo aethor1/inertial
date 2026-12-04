@@ -634,6 +634,11 @@ tfoot td {
   background: var(--danger-bg-hover);
 }
 
+.action-kill.armed {
+  background: var(--danger-fg);
+  color: var(--danger-bg);
+}
+
 button:focus-visible,
 .icon-clear:focus-visible,
 .action-btn:focus-visible {
