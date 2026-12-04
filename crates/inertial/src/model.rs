@@ -633,6 +633,7 @@ impl Model {
             }
             "tab.activate" => self.activate(string(request, "id")?)?,
             "tab.close" => self.close_tab(string(request, "id")?)?,
+            "tab.reopen" => self.reopen()?,
             "tab.pin" => {
                 let pinned = boolean(request, "pinned")?;
                 self.tab_mut(string(request, "id")?)
@@ -829,17 +830,46 @@ impl Model {
                 });
             }
             "folder.update" => {
-                let folder = self
+                let id = string(request, "id")?;
+                let index = self
                     .state
                     .folders
-                    .iter_mut()
-                    .find(|f| request.get("id").and_then(Value::as_str) == Some(&f.id))
+                    .iter()
+                    .position(|f| f.id == id)
                     .ok_or("unknown folder")?;
+                let workspace = self.state.folders[index].workspace.clone();
+                let next_parent = match request.get("parent") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(Value::String(parent_id)) => {
+                        let has_children = self
+                            .state
+                            .folders
+                            .iter()
+                            .any(|f| f.parent.as_deref() == Some(id));
+                        let valid_parent = parent_id != id
+                            && !has_children
+                            && self.state.folders.iter().any(|f| {
+                                &f.id == parent_id
+                                    && f.workspace == workspace
+                                    && f.parent.is_none()
+                            });
+                        if !valid_parent {
+                            return Err("folders support one nesting level".into());
+                        }
+                        Some(Some(parent_id.clone()))
+                    }
+                    Some(_) => return Err("invalid parent".into()),
+                };
+                let folder = &mut self.state.folders[index];
                 if let Some(name) = request.get("name").and_then(Value::as_str) {
                     folder.name = name.into();
                 }
                 if let Some(collapsed) = request.get("collapsed").and_then(Value::as_bool) {
                     folder.collapsed = collapsed;
+                }
+                if let Some(parent) = next_parent {
+                    folder.parent = parent;
                 }
             }
             "folder.delete" => {
@@ -1274,5 +1304,48 @@ mod tests {
             .collect();
         assert_eq!(live, vec![active.as_str()]);
         assert_eq!(model.tab(&initial).unwrap().sleep, SleepState::Discarded);
+    }
+
+    #[test]
+    fn folder_update_nesting_and_tab_reopen_command() {
+        let mut model = Model::default();
+        model
+            .command(&json!({"cmd":"folder.create","workspace":"home","name":"A"}))
+            .unwrap();
+        model
+            .command(&json!({"cmd":"folder.create","workspace":"home","name":"B"}))
+            .unwrap();
+        model
+            .command(&json!({"cmd":"folder.create","workspace":"home","name":"C"}))
+            .unwrap();
+        let a = model.state.folders[0].id.clone();
+        let b = model.state.folders[1].id.clone();
+        let c = model.state.folders[2].id.clone();
+
+        model
+            .command(&json!({"cmd":"folder.update","id":b,"parent":a}))
+            .unwrap();
+        assert_eq!(model.state.folders[1].parent.as_deref(), Some(a.as_str()));
+        assert!(model
+            .command(&json!({"cmd":"folder.update","id":a,"parent":c}))
+            .is_err());
+        assert!(model
+            .command(&json!({"cmd":"folder.update","id":c,"parent":b}))
+            .is_err());
+        assert!(model
+            .command(&json!({"cmd":"folder.update","id":a,"parent":a}))
+            .is_err());
+        model
+            .command(&json!({"cmd":"folder.update","id":b,"parent":null}))
+            .unwrap();
+        assert!(model.state.folders[1].parent.is_none());
+
+        let second = model.new_tab("https://reopen.example", "home", false);
+        model.activate(&second).unwrap();
+        model.command(&json!({"cmd":"tab.close","id":second})).unwrap();
+        assert!(model.tab(&second).is_none());
+        model.command(&json!({"cmd":"tab.reopen"})).unwrap();
+        assert_eq!(model.state.active_tab.as_deref(), Some(second.as_str()));
+        assert_eq!(model.tab(&second).unwrap().url, "https://reopen.example");
     }
 }
