@@ -33,6 +33,8 @@ pub struct TabSignals {
     pub gpu_bytes: u64,
     pub net_bytes_per_sec: u64,
     pub host: String,
+    #[serde(default)]
+    pub renderer: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +126,11 @@ const HOST_TTL_SECS: u64 = 30 * 86400;
 const ACTIVE_CLOCK_IDLE_LIMIT: u64 = 900;
 const DORMANT_MEAN_SECS: f32 = 57600.0;
 const RAYLEIGH_SCALE_INV: f32 = 0.8862269;
+const PROCESS_FLOOR_BYTES: f32 = 60e6;
+const DEFAULT_TAB_BYTES: f32 = 90e6;
+const MIN_PROC_BYTES: f32 = 50e6;
+const MIN_TAB_SHARE_BYTES: f32 = 1e6;
+const GIB: f32 = (1u64 << 30) as f32;
 const GITTINS_OFFSETS: [f32; 9] = [
     150.0, 300.0, 600.0, 1200.0, 2400.0, 4800.0, 9600.0, 19200.0, 38400.0,
 ];
@@ -568,6 +575,84 @@ fn exempt(t: &TabSignals) -> bool {
         || t.agent_owned
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ProcessKey<'a> {
+    Pid(u32),
+    Host(&'a str),
+    Tab(&'a str),
+}
+
+fn process_key(t: &TabSignals) -> ProcessKey<'_> {
+    if let Some(pid) = t.renderer {
+        ProcessKey::Pid(pid)
+    } else if !t.host.is_empty() {
+        ProcessKey::Host(&t.host)
+    } else {
+        ProcessKey::Tab(&t.id)
+    }
+}
+
+fn raw_tab_bytes(t: &TabSignals) -> f32 {
+    t.private_bytes as f32 + 0.2 * t.gpu_bytes as f32
+}
+
+fn process_ram_gb(tabs: &[&TabSignals]) -> (f32, Vec<f32>) {
+    let k = tabs.len();
+    if k == 0 {
+        return (0.0, Vec::new());
+    }
+    if k == 1 {
+        let raw = raw_tab_bytes(tabs[0]);
+        let total = if raw > 1.0 {
+            raw.max(MIN_PROC_BYTES)
+        } else {
+            PROCESS_FLOOR_BYTES + DEFAULT_TAB_BYTES
+        };
+        let floor = PROCESS_FLOOR_BYTES.min(total * 0.85);
+        let inc = (total - floor).max(MIN_TAB_SHARE_BYTES);
+        return (floor / GIB, vec![inc / GIB]);
+    }
+    let mut first_sample: Option<(u64, u64)> = None;
+    let mut all_same = true;
+    for t in tabs {
+        if raw_tab_bytes(t) > 1.0 {
+            let sample = (t.private_bytes, t.gpu_bytes);
+            if let Some(prev) = first_sample {
+                if prev != sample {
+                    all_same = false;
+                    break;
+                }
+            } else {
+                first_sample = Some(sample);
+            }
+        }
+    }
+    match first_sample {
+        None => (PROCESS_FLOOR_BYTES / GIB, vec![DEFAULT_TAB_BYTES / GIB; k]),
+        Some((priv_b, gpu_b)) if all_same => {
+            let total = (priv_b as f32 + 0.2 * gpu_b as f32).max(MIN_PROC_BYTES);
+            let floor = PROCESS_FLOOR_BYTES.min(total * 0.85);
+            let per_tab = ((total - floor) / k as f32).max(MIN_TAB_SHARE_BYTES);
+            (floor / GIB, vec![per_tab / GIB; k])
+        }
+        Some(_) => {
+            let incs = tabs
+                .iter()
+                .map(|t| {
+                    let raw = raw_tab_bytes(t);
+                    let b = if raw > 1.0 {
+                        raw.max(MIN_TAB_SHARE_BYTES)
+                    } else {
+                        DEFAULT_TAB_BYTES
+                    };
+                    b / GIB
+                })
+                .collect();
+            (PROCESS_FLOOR_BYTES / GIB, incs)
+        }
+    }
+}
+
 impl Policy {
     fn aggr(&self) -> f32 {
         self.aggressiveness.clamp(0.0, 1.0)
@@ -681,7 +766,7 @@ impl Policy {
 
     fn discard_shadow_price(&self, sys: &System) -> f32 {
         let a = self.aggr();
-        let base_c = 0.055 * 265.0f32.powf(a);
+        let base_c = 0.090 * 265.0f32.powf(a);
         let power_mult = if sys.battery_saver {
             1.6
         } else if sys.on_battery {
@@ -694,12 +779,16 @@ impl Policy {
     }
 
     fn ram_cost_gb(&self, t: &TabSignals) -> f32 {
-        let raw = t.private_bytes as f32 + 0.2 * t.gpu_bytes as f32;
-        let bytes = if raw > 1.0 { raw.max(50e6) } else { 150e6 };
-        bytes / (1u64 << 30) as f32
+        let raw = raw_tab_bytes(t);
+        let bytes = if raw > 1.0 {
+            raw.max(MIN_PROC_BYTES)
+        } else {
+            PROCESS_FLOOR_BYTES + DEFAULT_TAB_BYTES
+        };
+        bytes / GIB
     }
 
-    fn keep_value_per_gb_hr(
+    fn keep_value_per_hr(
         &self,
         t: &TabSignals,
         history: &History,
@@ -724,7 +813,7 @@ impl Policy {
         } else {
             1.0
         };
-        rate_hr * tod * ws * visits_floor * pin_mult / self.ram_cost_gb(t)
+        rate_hr * tod * ws * visits_floor * pin_mult
     }
 
     fn cpu_tier(&self, t: &TabSignals, sys: &System) -> SleepState {
@@ -866,9 +955,22 @@ impl Policy {
             (2400.0 * (1.0 - a) * (1.0 - a)).max(self.min_state_secs as f32) as u64;
 
         let mut actions = Vec::new();
-        let mut candidates: Vec<(f32, &TabSignals, SleepState)> = Vec::new();
-
+        let mut host_counts: HashMap<&str, usize> = HashMap::new();
         for t in &snap.tabs {
+            *host_counts.entry(t.host.as_str()).or_insert(0) += 1;
+        }
+
+        struct ProcMember<'a> {
+            tab_idx: usize,
+            tab: &'a TabSignals,
+            can_discard: bool,
+            can_sleep: bool,
+        }
+
+        let mut proc_groups: HashMap<ProcessKey<'_>, Vec<ProcMember<'_>>> = HashMap::new();
+        let mut proc_order: Vec<ProcessKey<'_>> = Vec::new();
+
+        for (tab_idx, t) in snap.tabs.iter().enumerate() {
             let (since, protect_until) = {
                 let is_live_wake = history.tabs.get(&t.id).is_some_and(|m| {
                     m.state == SleepState::Discarded
@@ -912,72 +1014,191 @@ impl Policy {
                         memo.state = SleepState::Live;
                         memo.since = now;
                     }
+                    let key = process_key(t);
+                    proc_groups
+                        .entry(key)
+                        .or_insert_with(|| {
+                            proc_order.push(key);
+                            Vec::new()
+                        })
+                        .push(ProcMember {
+                            tab_idx,
+                            tab: t,
+                            can_discard: false,
+                            can_sleep: false,
+                        });
                     continue;
                 }
                 (memo.since, memo.protect_until)
             };
-            if t.state == SleepState::Discarded || now < since.saturating_add(self.min_state_secs) {
+            if t.state == SleepState::Discarded {
                 continue;
             }
-
+            let can_sleep = now >= since.saturating_add(self.min_state_secs);
             let protected = now < protect_until && !heavy;
-            let wants_discard = if !protected && t.idle_secs >= min_discard_idle {
-                let need_hcount = t.visits_7d == 0
-                    && t.avg_return_gap_secs.is_none()
-                    && history
-                        .tab_stats
-                        .get(&t.id)
-                        .is_none_or(|ts| ts.gaps.is_empty());
-                let hcount = if need_hcount {
-                    snap.tabs.iter().filter(|o| o.host == t.host).count()
-                } else {
-                    1
-                };
-                let keep_val = self.keep_value_per_gb_hr(t, history, hcount, tod);
-                if keep_val < shadow_c {
-                    Some(keep_val)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let Some(keep_val) = wants_discard {
-                let priority = shadow_c / keep_val.max(1e-5);
-                candidates.push((priority, t, SleepState::Discarded));
-            } else {
-                let target = self.cpu_tier(t, sys);
-                if target > t.state {
-                    candidates.push((1.0 + t.cpu_pct, t, target));
-                }
-            }
+            let can_discard = can_sleep && !protected && t.idle_secs >= min_discard_idle;
+            let key = process_key(t);
+            proc_groups
+                .entry(key)
+                .or_insert_with(|| {
+                    proc_order.push(key);
+                    Vec::new()
+                })
+                .push(ProcMember {
+                    tab_idx,
+                    tab: t,
+                    can_discard,
+                    can_sleep,
+                });
         }
         history.tabs.retain(|_, m| m.last_seen_tick == now);
 
-        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        struct DiscardCand<'a> {
+            eff_ratio: f32,
+            freed_gb: f32,
+            indiv_ratio: f32,
+            tab_idx: usize,
+            tab: &'a TabSignals,
+        }
+
+        let mut discard_cands: Vec<DiscardCand<'_>> = Vec::new();
+        let mut sleep_cands: Vec<(f32, usize, &TabSignals, SleepState)> = Vec::new();
+
+        for key in proc_order {
+            let group = &proc_groups[&key];
+            let tabs_ref: Vec<&TabSignals> = group.iter().map(|m| m.tab).collect();
+            let (floor_gb, inc_gb) = process_ram_gb(&tabs_ref);
+            let all_discardable = group.iter().all(|m| m.can_discard);
+
+            let v_hr: Vec<f32> = group
+                .iter()
+                .map(|m| {
+                    if !m.can_discard {
+                        return 0.0;
+                    }
+                    let hcount = host_counts.get(m.tab.host.as_str()).copied().unwrap_or(1);
+                    self.keep_value_per_hr(m.tab, history, hcount, tod)
+                })
+                .collect();
+
+            if all_discardable {
+                let k = group.len();
+                let mut order: Vec<usize> = (0..k).collect();
+                order.sort_by(|&i, &j| {
+                    (v_hr[i] / inc_gb[i])
+                        .total_cmp(&(v_hr[j] / inc_gb[j]))
+                        .then_with(|| inc_gb[j].total_cmp(&inc_gb[i]))
+                        .then_with(|| group[i].tab_idx.cmp(&group[j].tab_idx))
+                });
+                let partial_gain: f32 = order
+                    .iter()
+                    .map(|&i| (shadow_c * inc_gb[i] - v_hr[i]).max(0.0))
+                    .sum();
+                let total_gb: f32 = floor_gb + inc_gb.iter().sum::<f32>();
+                let total_v: f32 = v_hr.iter().sum();
+                let full_gain = shadow_c * total_gb - total_v;
+
+                if full_gain > partial_gain && full_gain > 0.0 {
+                    let mut rem_v = total_v;
+                    let mut rem_gb = total_gb;
+                    for pos in 0..k {
+                        let idx = order[pos];
+                        let indiv_ratio = v_hr[idx] / inc_gb[idx];
+                        let bundle_ratio = rem_v / rem_gb;
+                        if pos + 1 < k && indiv_ratio < bundle_ratio {
+                            discard_cands.push(DiscardCand {
+                                eff_ratio: indiv_ratio,
+                                freed_gb: inc_gb[idx],
+                                indiv_ratio,
+                                tab_idx: group[idx].tab_idx,
+                                tab: group[idx].tab,
+                            });
+                            rem_v = (rem_v - v_hr[idx]).max(0.0);
+                            rem_gb = (rem_gb - inc_gb[idx]).max(MIN_TAB_SHARE_BYTES / GIB);
+                        } else {
+                            let rem_n = (k - pos) as f32;
+                            let per_tab_gb = rem_gb / rem_n;
+                            for &b_idx in &order[pos..] {
+                                discard_cands.push(DiscardCand {
+                                    eff_ratio: bundle_ratio,
+                                    freed_gb: per_tab_gb,
+                                    indiv_ratio: v_hr[b_idx] / inc_gb[b_idx],
+                                    tab_idx: group[b_idx].tab_idx,
+                                    tab: group[b_idx].tab,
+                                });
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            for (i, m) in group.iter().enumerate() {
+                if m.can_discard {
+                    let indiv_ratio = v_hr[i] / inc_gb[i];
+                    if indiv_ratio < shadow_c {
+                        discard_cands.push(DiscardCand {
+                            eff_ratio: indiv_ratio,
+                            freed_gb: inc_gb[i],
+                            indiv_ratio,
+                            tab_idx: m.tab_idx,
+                            tab: m.tab,
+                        });
+                        continue;
+                    }
+                }
+                if m.can_sleep {
+                    let target = self.cpu_tier(m.tab, sys);
+                    if target > m.tab.state {
+                        sleep_cands.push((1.0 + m.tab.cpu_pct, m.tab_idx, m.tab, target));
+                    }
+                }
+            }
+        }
+
+        discard_cands.sort_by(|a, b| {
+            a.eff_ratio
+                .total_cmp(&b.eff_ratio)
+                .then_with(|| b.freed_gb.total_cmp(&a.freed_gb))
+                .then_with(|| a.indiv_ratio.total_cmp(&b.indiv_ratio))
+                .then_with(|| a.tab_idx.cmp(&b.tab_idx))
+        });
+        sleep_cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
         let mut budget = if sys.mem_load_pct >= self.unlimited_discard_pct {
             usize::MAX
         } else {
             snap.tabs.len() / 3
         };
 
-        for (_, t, mut target) in candidates {
-            if target == SleepState::Discarded {
-                if budget == 0 {
-                    target = SleepState::Frozen;
-                    if target <= t.state {
-                        continue;
-                    }
-                } else {
-                    budget -= 1;
+        for cand in discard_cands {
+            let t = cand.tab;
+            let target = if budget == 0 {
+                if SleepState::Frozen <= t.state {
+                    continue;
                 }
+                SleepState::Frozen
+            } else {
+                budget -= 1;
+                SleepState::Discarded
+            };
+            let id = t.id.clone();
+            actions.push(match target {
+                SleepState::Frozen => Action::Freeze(id),
+                _ => Action::Discard(id),
+            });
+            if let Some(m) = history.tabs.get_mut(&t.id) {
+                m.state = target;
+                m.since = now;
             }
+        }
+
+        for (_, _, t, target) in sleep_cands {
             let id = t.id.clone();
             actions.push(match target {
                 SleepState::Throttled => Action::Throttle(id),
-                SleepState::Frozen => Action::Freeze(id),
-                _ => Action::Discard(id),
+                _ => Action::Freeze(id),
             });
             if let Some(m) = history.tabs.get_mut(&t.id) {
                 m.state = target;
@@ -1062,7 +1283,7 @@ impl Policy {
                     let share =
                         history.prewarm_share(&t.host, active_host, now, self.prewarm_min_hits);
                     if share >= self.prewarm_min_share
-                        && snap.tabs.iter().filter(|o| o.host == t.host).count() <= 1
+                        && host_counts.get(t.host.as_str()).copied().unwrap_or(0) <= 1
                     {
                         score = score.max(share);
                     }
@@ -1116,6 +1337,7 @@ mod tests {
             gpu_bytes: 0,
             net_bytes_per_sec: 0,
             host: format!("{id}.com"),
+            renderer: None,
         }
     }
 
@@ -1578,5 +1800,281 @@ mod tests {
         active.is_active = true;
         let s = snap(wake_t + 120, sys(60), vec![chat, active]);
         assert_eq!(p.decide(&s, &mut h), vec![Action::Wake("chat".into())]);
+    }
+
+    #[test]
+    fn last_tab_of_process_preferred_over_shared_process_tab() {
+        let mut alone = tab("alone", 50_000);
+        alone.renderer = Some(10);
+        alone.private_bytes = 180_000_000;
+
+        let mut shared_cold = tab("shared_cold", 50_000);
+        shared_cold.renderer = Some(20);
+        shared_cold.private_bytes = 280_000_000;
+
+        let mut shared_active = tab("shared_active", 0);
+        shared_active.renderer = Some(20);
+        shared_active.private_bytes = 280_000_000;
+        shared_active.is_active = true;
+
+        let s = Snapshot {
+            now_secs: 100_000,
+            system: sys(50),
+            tabs: vec![shared_cold.clone(), shared_active.clone(), alone.clone()],
+        };
+        let actions = run(&s);
+        assert_eq!(
+            actions,
+            vec![
+                Action::Discard("alone".into()),
+                Action::Freeze("shared_cold".into()),
+            ]
+        );
+
+        let mut alone_mid = tab("alone", 7_200);
+        alone_mid.renderer = Some(10);
+        alone_mid.private_bytes = 180_000_000;
+        alone_mid.avg_return_gap_secs = Some(20_000);
+
+        let mut shared_mid = tab("shared_mid", 7_200);
+        shared_mid.renderer = Some(20);
+        shared_mid.private_bytes = 200_000_000;
+        shared_mid.avg_return_gap_secs = Some(20_000);
+
+        let mut shared_hot = tab("shared_hot", 0);
+        shared_hot.renderer = Some(20);
+        shared_hot.private_bytes = 200_000_000;
+        shared_hot.is_active = true;
+
+        let s2 = snap(
+            100_000,
+            sys(50),
+            vec![shared_mid, shared_hot, alone_mid, tab("filler3", 0)],
+        );
+        let actions2 = run(&s2);
+        assert!(actions2.contains(&Action::Discard("alone".into())));
+        assert!(!actions2.contains(&Action::Discard("shared_mid".into())));
+    }
+
+    #[test]
+    fn whole_low_value_process_discarded_together_when_all_eligible() {
+        let mut c1 = tab("c1", 7_200);
+        c1.renderer = Some(30);
+        c1.private_bytes = 200_000_000;
+        c1.avg_return_gap_secs = Some(30_000);
+
+        let mut c2 = tab("c2", 7_200);
+        c2.renderer = Some(30);
+        c2.private_bytes = 200_000_000;
+        c2.avg_return_gap_secs = Some(30_000);
+
+        let mut e1 = tab("e1", 7_200);
+        e1.renderer = Some(40);
+        e1.private_bytes = 200_000_000;
+        e1.avg_return_gap_secs = Some(30_000);
+
+        let mut e2 = tab("e2", 0);
+        e2.renderer = Some(40);
+        e2.private_bytes = 200_000_000;
+        e2.is_active = true;
+
+        let p = Policy::default();
+        let s = Snapshot {
+            now_secs: 100_000,
+            system: sys(50),
+            tabs: vec![
+                c1,
+                c2,
+                e1,
+                e2,
+                tab("f1", 0),
+                tab("f2", 0),
+                tab("f3", 0),
+                tab("f4", 0),
+                tab("f5", 0),
+            ],
+        };
+        let actions = p.decide(&s, &mut History::default());
+        assert!(actions.contains(&Action::Discard("c1".into())));
+        assert!(actions.contains(&Action::Discard("c2".into())));
+        assert!(!actions.contains(&Action::Discard("e1".into())));
+        assert!(!actions.contains(&Action::Discard("e2".into())));
+    }
+
+    #[test]
+    fn process_with_exempt_tab_is_never_treated_as_freeable() {
+        let flags: [fn(&mut TabSignals); 8] = [
+            |t| t.is_active = true,
+            |t| t.visible_in_split = true,
+            |t| t.audible = true,
+            |t| t.capturing_media = true,
+            |t| t.has_unsaved_form = true,
+            |t| t.downloading = true,
+            |t| t.has_devtools = true,
+            |t| t.agent_owned = true,
+        ];
+        for set in flags {
+            let mut ex = tab("ex", 7_200);
+            ex.renderer = Some(50);
+            ex.private_bytes = 200_000_000;
+            ex.avg_return_gap_secs = Some(24_000);
+            set(&mut ex);
+
+            let mut sibling = tab("sib", 7_200);
+            sibling.renderer = Some(50);
+            sibling.private_bytes = 200_000_000;
+            sibling.avg_return_gap_secs = Some(24_000);
+
+            let mut alone = tab("alone", 7_200);
+            alone.renderer = Some(60);
+            alone.private_bytes = 200_000_000;
+            alone.avg_return_gap_secs = Some(24_000);
+
+            let s = Snapshot {
+                now_secs: 100_000,
+                system: sys(50),
+                tabs: vec![sibling, ex, alone, tab("f1", 0), tab("f2", 0), tab("f3", 0)],
+            };
+            let actions = run(&s);
+            assert!(
+                !actions.iter().any(|a| matches!(a, Action::Discard(id) | Action::Freeze(id) | Action::Throttle(id) if id == "ex"))
+            );
+            assert!(actions.contains(&Action::Discard("alone".into())));
+            assert!(!actions.contains(&Action::Discard("sib".into())));
+        }
+    }
+
+    #[test]
+    fn host_aware_discard_respects_budget_and_hysteresis() {
+        let mut tabs = Vec::new();
+        for p in 0..3u32 {
+            for j in 0..3 {
+                let mut t = tab(&format!("p{p}_t{j}"), 100_000);
+                t.host = format!("site{p}.com");
+                t.renderer = Some(p + 1);
+                t.private_bytes = 240_000_000;
+                tabs.push(t);
+            }
+        }
+        let normal = run(&Snapshot {
+            now_secs: 200_000,
+            system: sys(50),
+            tabs: tabs.clone(),
+        });
+        let discards = normal
+            .iter()
+            .filter(|a| matches!(a, Action::Discard(_)))
+            .count();
+        assert_eq!(discards, 3);
+
+        let critical = run(&Snapshot {
+            now_secs: 200_000,
+            system: sys(92),
+            tabs,
+        });
+        let crit_discards = critical
+            .iter()
+            .filter(|a| matches!(a, Action::Discard(_)))
+            .count();
+        assert_eq!(crit_discards, 9);
+
+        let p = Policy::default();
+        let mut h = History::default();
+        let mut a = tab("a", 150);
+        a.renderer = Some(99);
+        a.private_bytes = 200_000_000;
+        a.avg_return_gap_secs = Some(300);
+        let mut b = tab("b", 7_200);
+        b.renderer = Some(99);
+        b.private_bytes = 200_000_000;
+        b.avg_return_gap_secs = Some(30_000);
+
+        let r1 = p.decide(
+            &snap(
+                1000,
+                sys(50),
+                vec![a.clone(), b.clone(), tab("f3", 0), tab("f4", 0)],
+            ),
+            &mut h,
+        );
+        assert!(r1.contains(&Action::Throttle("a".into())));
+        assert!(!r1.contains(&Action::Discard("b".into())));
+
+        a.state = SleepState::Throttled;
+        a.idle_secs = 7_200;
+        a.avg_return_gap_secs = Some(30_000);
+        b.state = SleepState::Frozen;
+        let r2 = p.decide(
+            &snap(
+                1030,
+                sys(50),
+                vec![a.clone(), b.clone(), tab("f3", 0), tab("f4", 0)],
+            ),
+            &mut h,
+        );
+        assert!(!r2.contains(&Action::Discard("a".into())));
+        assert!(!r2.contains(&Action::Discard("b".into())));
+
+        let r3 = p.decide(
+            &snap(1060, sys(50), vec![a, b, tab("f3", 0), tab("f4", 0)]),
+            &mut h,
+        );
+        assert!(r3.contains(&Action::Discard("a".into())));
+        assert!(r3.contains(&Action::Discard("b".into())));
+    }
+
+    #[test]
+    fn tab_signals_serde_defaults_renderer_and_host_fallback() {
+        let json = r#"{
+            "id": "t1",
+            "state": "live",
+            "is_active": false,
+            "visible_in_split": false,
+            "pinned": false,
+            "essential": false,
+            "workspace_active": true,
+            "audible": false,
+            "capturing_media": false,
+            "has_unsaved_form": false,
+            "downloading": false,
+            "has_devtools": false,
+            "agent_owned": false,
+            "idle_secs": 10000,
+            "visits_7d": 0,
+            "avg_return_gap_secs": null,
+            "cpu_pct": 0.0,
+            "private_bytes": 180000000,
+            "gpu_bytes": 0,
+            "net_bytes_per_sec": 0,
+            "host": "solo.com"
+        }"#;
+        let parsed: TabSignals = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.renderer, None);
+
+        let mut shared_cold = tab("shared_cold", 50_000);
+        shared_cold.host = "shared.com".into();
+        shared_cold.private_bytes = 280_000_000;
+
+        let mut shared_active = tab("shared_active", 0);
+        shared_active.host = "shared.com".into();
+        shared_active.private_bytes = 280_000_000;
+        shared_active.is_active = true;
+
+        let mut alone = tab("alone", 50_000);
+        alone.host = "solo.com".into();
+        alone.private_bytes = 180_000_000;
+
+        let s = Snapshot {
+            now_secs: 100_000,
+            system: sys(50),
+            tabs: vec![shared_cold, shared_active, alone],
+        };
+        assert_eq!(
+            run(&s),
+            vec![
+                Action::Discard("alone".into()),
+                Action::Freeze("shared_cold".into()),
+            ]
+        );
     }
 }

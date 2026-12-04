@@ -72,6 +72,7 @@ const KINDS: [Kind; 8] = [
 struct Tab {
     kind: Kind,
     host: String,
+    proc_id: usize,
     workspace: u8,
     pinned: bool,
     ram: u64,
@@ -88,6 +89,7 @@ struct Tab {
 
 struct World {
     tabs: Vec<Tab>,
+    proc_floor: Vec<u64>,
     spikes: Vec<(u64, u64, u64)>,
     hoard: bool,
 }
@@ -357,6 +359,7 @@ fn build_world(seed: u64, counts: [usize; 8], research_hosts: usize, hoard: bool
             tabs.push(Tab {
                 kind,
                 host,
+                proc_id: 0,
                 workspace,
                 pinned: matches!(kind, Kind::Chat | Kind::Mail) && n == 0,
                 ram: ram as u64 * MB,
@@ -383,8 +386,23 @@ fn build_world(seed: u64, counts: [usize; 8], research_hosts: usize, hoard: bool
             ));
         }
     }
+    let mut host_ids: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut proc_floor = Vec::new();
+    for t in &mut tabs {
+        let pid = if let Some(&id) = host_ids.get(&t.host) {
+            id
+        } else {
+            let id = proc_floor.len();
+            host_ids.insert(t.host.clone(), id);
+            proc_floor.push(rng.range(40.0, 80.0) as u64 * MB);
+            id
+        };
+        t.proc_id = pid;
+        t.ram = t.ram.saturating_sub(proc_floor[pid]).max(20 * MB);
+    }
     World {
         tabs,
+        proc_floor,
         spikes,
         hoard,
     }
@@ -446,6 +464,32 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
     let mut s = Stats::default();
     let (mut ram_sum, mut gpu_sum, mut ticks) = (0.0, 0.0, 0.0);
     let mut k = 0;
+    let np = w.proc_floor.len();
+    let mut proc_live = vec![0u32; np];
+    let mut proc_ram = vec![0u64; np];
+    let mut proc_gpu = vec![0u64; np];
+    let tally = |open: &[usize],
+                 state: &[SleepState],
+                 proc_live: &mut [u32],
+                 proc_ram: &mut [u64],
+                 proc_gpu: &mut [u64]| {
+        proc_live.fill(0);
+        proc_ram.fill(0);
+        proc_gpu.fill(0);
+        for &i in open {
+            if state[i] != SleepState::Discarded {
+                let p = w.tabs[i].proc_id;
+                proc_live[p] += 1;
+                proc_ram[p] += w.tabs[i].ram;
+                proc_gpu[p] += w.tabs[i].gpu;
+            }
+        }
+        for p in 0..np {
+            if proc_live[p] > 0 {
+                proc_ram[p] += w.proc_floor[p];
+            }
+        }
+    };
     for now in (START..END).step_by(TICK as usize) {
         while k < events.len() && events[k].0 <= now {
             let i = events[k].1;
@@ -468,16 +512,14 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
         let open: Vec<usize> = (0..n).filter(|&i| w.tabs[i].opened <= now).collect();
         let audible = |i: usize| w.tabs[i].audible.iter().any(|&(a, b)| a <= now && now < b);
         let dirty = |i: usize| w.tabs[i].dirty.0 <= now && now < w.tabs[i].dirty.1;
+        tally(&open, &state, &mut proc_live, &mut proc_ram, &mut proc_gpu);
         let used = BASE_RAM
             + w.spikes
                 .iter()
                 .filter(|x| x.0 <= now && now < x.1)
                 .map(|x| x.2)
                 .sum::<u64>()
-            + open
-                .iter()
-                .map(|&i| cost(&w.tabs[i], state[i]).1)
-                .sum::<u64>();
+            + proc_ram.iter().sum::<u64>();
         let battery_now = on_battery(now);
         battery = if battery_now {
             (battery - 20.0 * TICK as f64 / HOUR as f64).max(5.0)
@@ -508,8 +550,14 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
                     .iter()
                     .map(|&i| {
                         let t = &w.tabs[i];
-                        let (cpu_pct, private_bytes, gpu_bytes, net_bytes_per_sec) =
-                            cost(t, state[i]);
+                        let (cpu_pct, _, _, net_bytes_per_sec) = cost(t, state[i]);
+                        let (renderer, private_bytes, gpu_bytes) =
+                            if state[i] == SleepState::Discarded {
+                                (None, 0, 0)
+                            } else {
+                                let p = t.proc_id;
+                                (Some(p as u32 + 1), proc_ram[p], proc_gpu[p])
+                            };
                         let v = &seen[i];
                         TabSignals {
                             id: i.to_string(),
@@ -534,6 +582,7 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
                             gpu_bytes,
                             net_bytes_per_sec,
                             host: t.host.clone(),
+                            renderer,
                         }
                     })
                     .collect();
@@ -558,12 +607,18 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
                 }
             }
         }
+        tally(&open, &state, &mut proc_live, &mut proc_ram, &mut proc_gpu);
+        ram_sum += proc_ram.iter().sum::<u64>() as f64;
+        gpu_sum += proc_gpu.iter().sum::<u64>() as f64;
         for &i in &open {
-            let (cpu, ram, gpu, _) = cost(&w.tabs[i], state[i]);
+            let (cpu, _, _, _) = cost(&w.tabs[i], state[i]);
             s.cpu_secs += cpu as f64 * TICK as f64 / 100.0;
-            ram_sum += ram as f64;
-            s.ram_kind[w.tabs[i].kind as usize] += ram as f64;
-            gpu_sum += gpu as f64;
+            if state[i] != SleepState::Discarded {
+                let p = w.tabs[i].proc_id;
+                let share =
+                    w.tabs[i].ram as f64 + w.proc_floor[p] as f64 / proc_live[p].max(1) as f64;
+                s.ram_kind[w.tabs[i].kind as usize] += share;
+            }
         }
         ticks += 1.0;
     }
