@@ -35,6 +35,7 @@ let themeAccent = "#6d8cff";
 let themeAccentFg = "#0b0e14";
 let themeGradCss = "linear-gradient(145deg, #171b2e, #1f2544, #2a1f3d)";
 let themeGrain = "0.22";
+let themeNebula = ["#5b4bd6", "#1f8fb8", "#b14fc7"];
 
 let lastWsHeaderIcon = "";
 let lastWsHeaderName = "";
@@ -97,6 +98,9 @@ const el = {
   urlBarText: document.getElementById("url-bar-text"),
   btnSplit: document.getElementById("btn-split"),
   btnCompact: document.getElementById("btn-compact"),
+  btnWinMin: document.getElementById("btn-win-min"),
+  btnWinMax: document.getElementById("btn-win-max"),
+  btnWinClose: document.getElementById("btn-win-close"),
   content: document.getElementById("content"),
   splitLayer: document.getElementById("split-layer"),
   glanceLayer: document.getElementById("glance-layer"),
@@ -187,7 +191,7 @@ function computeContrastFg(colorStr) {
 }
 
 function syncThemeStyle() {
-  const css = `:root{--accent:${themeAccent};--accent-fg:${themeAccentFg};--ws-gradient:${themeGradCss};--grain:${themeGrain};--sidebar-width:${Math.round(sidebarWidth)}px}`;
+  const css = `:root{--accent:${themeAccent};--accent-fg:${themeAccentFg};--ws-gradient:${themeGradCss};--grain:${themeGrain};--ws-a:${themeNebula[0]};--ws-b:${themeNebula[1]};--ws-c:${themeNebula[2]};--sidebar-width:${Math.round(sidebarWidth)}px}`;
   if (css === lastThemeCss) return;
   lastThemeCss = css;
   ensureThemeStyleEl().textContent = css;
@@ -202,10 +206,31 @@ function refreshModAccentContrast() {
   }
 }
 
+function nebulaColor(hex, fallback, lightness) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return fallback;
+  const n = parseInt(m[1], 16);
+  const r = ((n >> 16) & 255) / 255;
+  const g = ((n >> 8) & 255) / 255;
+  const b = (n & 255) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  if (d < 0.02) return fallback;
+  let h;
+  if (max === r) h = ((g - b) / d) % 6;
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  h = Math.round(((h * 60) + 360) % 360);
+  const l = (max + min) / 2;
+  const sat = d / (1 - Math.abs(2 * l - 1));
+  return `hsl(${h} ${Math.round(Math.max(0.55, Math.min(0.85, sat)) * 100)}% ${lightness}%)`;
+}
+
 function applyTheme(ws) {
   if (!ws || !ws.theme) return;
-  const { accent, gradient, grain, mode } = ws.theme;
-  const nextMode = resolveThemeMode(mode);
+  const { accent, gradient, grain } = ws.theme;
+  const nextMode = resolveThemeMode("dark");
   if (nextMode !== lastThemeMode) {
     lastThemeMode = nextMode;
     document.documentElement.dataset.theme = nextMode;
@@ -217,6 +242,11 @@ function applyTheme(ws) {
     ? `linear-gradient(145deg, ${stops[0]}, ${stops[0]})`
     : `linear-gradient(145deg, ${stops.join(", ")})`;
   themeGrain = String(typeof grain === "number" ? Math.max(0, Math.min(1, grain)) : 0.2);
+  themeNebula = [
+    nebulaColor(stops[stops.length - 1], themeAccent, 46),
+    nebulaColor(stops[0], "#1f8fb8", 40),
+    nebulaColor(stops[1] || stops[0], themeAccent, 50)
+  ];
   syncThemeStyle();
   refreshModAccentContrast();
 }
@@ -484,6 +514,24 @@ function renderStaticIcons() {
   el.btnReload.appendChild(createIcon("reload"));
   el.btnSplit.appendChild(createIcon("splitRow"));
   el.btnCompact.appendChild(createIcon("sidebar"));
+  el.btnWinMin.appendChild(createIcon("winMin"));
+  el.btnWinClose.appendChild(createIcon("winClose"));
+  syncWindowState({ maximized: false, focused: true });
+}
+
+let windowMaximized = null;
+
+function syncWindowState(info) {
+  const maximized = Boolean(info?.maximized);
+  document.body.classList.toggle("window-blurred", info?.focused === false);
+  if (maximized === windowMaximized) return;
+  windowMaximized = maximized;
+  document.body.classList.toggle("window-maximized", maximized);
+  el.btnWinMax.textContent = "";
+  el.btnWinMax.appendChild(createIcon(maximized ? "winRestore" : "winMax"));
+  const label = maximized ? "Restore" : "Maximize";
+  el.btnWinMax.setAttribute("aria-label", label);
+  el.btnWinMax.title = label;
 }
 
 function initTabSections() {
@@ -2298,6 +2346,10 @@ function wireEvents() {
     send({ cmd: "tab.new", url: "inertial://taskmanager" });
   });
 
+  el.btnWinMin.addEventListener("click", () => send({ cmd: "window.minimize" }));
+  el.btnWinMax.addEventListener("click", () => send({ cmd: "window.toggleMaximize" }));
+  el.btnWinClose.addEventListener("click", () => send({ cmd: "window.close" }));
+
   el.btnBack.addEventListener("click", () => {
     if (state?.activeTab) send({ cmd: "nav.back", id: state.activeTab });
   });
@@ -2579,6 +2631,9 @@ function boot() {
     window.inertial.on("power", (power) => {
       lastPower = power || lastPower;
       syncBatterySaverClass();
+    });
+    window.inertial.on("window", (info) => {
+      syncWindowState(info);
     });
   }
 

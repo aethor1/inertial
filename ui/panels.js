@@ -752,38 +752,14 @@ export function openMods(mods = null) {
 }
 
 const THEME_PRESETS = [
-  {
-    name: "Cobalt",
-    theme: { accent: "#7aa2ff", gradient: ["#121728", "#1c233d", "#261d3a"], grain: 0.2, mode: "dark" }
-  },
-  {
-    name: "Pine",
-    theme: { accent: "#4fd1a5", gradient: ["#0f1e1a", "#162b25", "#13232e"], grain: 0.18, mode: "dark" }
-  },
-  {
-    name: "Ember",
-    theme: { accent: "#f59e56", gradient: ["#1c1317", "#2b1b1d", "#211c26"], grain: 0.24, mode: "dark" }
-  },
-  {
-    name: "Plum",
-    theme: { accent: "#d48cff", gradient: ["#1b1224", "#2b1a36"], grain: 0.22, mode: "dark" }
-  },
-  {
-    name: "Obsidian",
-    theme: { accent: "#7dd3fc", gradient: ["#12151c", "#1e2430"], grain: 0.14, mode: "dark" }
-  },
-  {
-    name: "Mist",
-    theme: { accent: "#1d56d8", gradient: ["#edf2fa", "#e2ebf7", "#ebe8f7"], grain: 0.12, mode: "light" }
-  },
-  {
-    name: "Sage",
-    theme: { accent: "#12734f", gradient: ["#edf5f0", "#e1efe7", "#e8f0f3"], grain: 0.14, mode: "light" }
-  },
-  {
-    name: "Linen",
-    theme: { accent: "#a64a08", gradient: ["#f7f2ea", "#efe6d8"], grain: 0.16, mode: "light" }
-  }
+  { name: "Andromeda", theme: { accent: "#8ea2ff", gradient: ["#16205a", "#24185a", "#3a1c6b"], grain: 0.2, mode: "dark" } },
+  { name: "Aurora", theme: { accent: "#5eead4", gradient: ["#0c3a44", "#0f2f52", "#1c4a3a"], grain: 0.2, mode: "dark" } },
+  { name: "Orion", theme: { accent: "#ff8fb1", gradient: ["#4a1438", "#2a1550", "#5a1a2e"], grain: 0.2, mode: "dark" } },
+  { name: "Nova", theme: { accent: "#ffb86b", gradient: ["#4a2a10", "#3a1830", "#552414"], grain: 0.2, mode: "dark" } },
+  { name: "Nebula", theme: { accent: "#e39bff", gradient: ["#3a1458", "#141e5c", "#5a1a5a"], grain: 0.2, mode: "dark" } },
+  { name: "Comet", theme: { accent: "#7dd3fc", gradient: ["#0d2c55", "#102a4a", "#123a5c"], grain: 0.2, mode: "dark" } },
+  { name: "Pulsar", theme: { accent: "#a3e635", gradient: ["#1c3a12", "#0f2e3a", "#23381a"], grain: 0.2, mode: "dark" } },
+  { name: "Eclipse", theme: { accent: "#c7d2fe", gradient: ["#121a3c", "#0c1230"], grain: 0.2, mode: "dark" } }
 ];
 
 export function openWorkspaceDialog(mode, workspace = null) {

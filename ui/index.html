@@ -13,28 +13,35 @@
   <script src="./bridge.js"></script>
   <script>if (typeof window.inertial === "undefined") { const s = document.createElement("script"); s.src = "./mock.js"; window.__inertialMockReady = new Promise((r) => { s.onload = s.onerror = r; }); document.head.appendChild(s); }</script>
 </head>
-<body>
+<body class="space-backdrop">
   <div id="drag-sliver" class="drag-region" aria-hidden="true"></div>
   <div id="compact-hotzone" aria-hidden="true"></div>
   <div id="shell">
     <aside id="sidebar" aria-label="Browser sidebar">
       <div class="sidebar-top">
-        <div class="sidebar-controls" aria-label="Navigation and view controls">
+        <div class="sidebar-controls drag-region" aria-label="Window, navigation and view controls">
           <div class="sidebar-view-controls">
-            <button id="btn-compact" type="button" class="icon-btn" aria-label="Toggle compact mode" aria-pressed="false" title="Compact mode (Ctrl+Alt+C)"></button>
-            <button id="btn-split" type="button" class="icon-btn" aria-label="Split view layout" aria-haspopup="menu" aria-expanded="false" title="Split view"></button>
+            <button id="btn-compact" type="button" class="icon-btn no-drag" aria-label="Toggle compact mode" aria-pressed="false" title="Compact mode (Ctrl+Alt+C)"></button>
+            <button id="btn-split" type="button" class="icon-btn no-drag" aria-label="Split view layout" aria-haspopup="menu" aria-expanded="false" title="Split view"></button>
           </div>
+          <div class="win-controls">
+            <button id="btn-win-min" type="button" class="win-btn no-drag" aria-label="Minimize" title="Minimize"></button>
+            <button id="btn-win-max" type="button" class="win-btn no-drag" aria-label="Maximize" title="Maximize"></button>
+            <button id="btn-win-close" type="button" class="win-btn win-close no-drag" aria-label="Close" title="Close"></button>
+          </div>
+        </div>
+
+        <div class="url-row">
           <div class="nav-controls">
             <button id="btn-back" type="button" class="icon-btn" aria-label="Back" title="Back"></button>
             <button id="btn-forward" type="button" class="icon-btn" aria-label="Forward" title="Forward"></button>
             <button id="btn-reload" type="button" class="icon-btn" aria-label="Reload" title="Reload"></button>
           </div>
+          <button id="url-bar-btn" type="button" class="url-bar" aria-label="Address bar and command palette">
+            <span id="url-bar-icon" class="url-bar-icon"></span>
+            <span id="url-bar-text" class="url-bar-text">Search or enter URL</span>
+          </button>
         </div>
-
-        <button id="url-bar-btn" type="button" class="url-bar" aria-label="Address bar and command palette">
-          <span id="url-bar-icon" class="url-bar-icon"></span>
-          <span id="url-bar-text" class="url-bar-text">Search or enter URL</span>
-        </button>
       </div>
 
       <section id="essentials-section" class="essentials-grid" aria-label="Essentials"></section>

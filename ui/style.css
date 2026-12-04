@@ -26,74 +26,39 @@
   --font-size-sm: 12px;
   --font-size: 13px;
   --font-size-lg: 15px;
-  --bg: #141722;
-  --bg-elevated: rgba(24, 27, 38, 0.92);
-  --sidebar-bg: rgba(10, 12, 20, 0.16);
-  --sidebar-overlay-bg: rgba(16, 19, 30, 0.72);
-  --toolbar-bg: rgba(16, 19, 29, 0.72);
-  --surface: rgba(255, 255, 255, 0.065);
-  --surface-hover: rgba(255, 255, 255, 0.11);
-  --surface-active: rgba(255, 255, 255, 0.17);
-  --url-bg: rgba(255, 255, 255, 0.075);
-  --url-bg-hover: rgba(255, 255, 255, 0.12);
-  --tile-bg: rgba(255, 255, 255, 0.08);
-  --tile-bg-hover: rgba(255, 255, 255, 0.13);
-  --tile-border: rgba(255, 255, 255, 0.08);
-  --tile-active-bg: rgba(255, 255, 255, 0.18);
-  --tile-active-border: rgba(255, 255, 255, 0.24);
-  --tile-active-shadow: 0 2px 10px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.16);
-  --tab-active-bg: rgba(255, 255, 255, 0.15);
-  --tab-active-border: rgba(255, 255, 255, 0.14);
-  --tab-active-shadow: 0 1px 4px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  --divider-color: rgba(255, 255, 255, 0.11);
-  --border: rgba(255, 255, 255, 0.1);
-  --border-strong: rgba(255, 255, 255, 0.18);
-  --fg: #f4f6fb;
-  --fg-soft: rgba(244, 246, 251, 0.84);
-  --muted: rgba(244, 246, 251, 0.58);
-  --danger: #f05a68;
-  --backdrop: rgba(6, 8, 14, 0.48);
-  --shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
-  --shadow-lg: 0 22px 56px rgba(0, 0, 0, 0.52);
+  --bg: var(--space-navy);
+  --bg-elevated: var(--surface-pop);
+  --sidebar-bg: linear-gradient(180deg, rgba(6, 10, 30, 0.5), rgba(6, 10, 30, 0.62));
+  --sidebar-overlay-bg: rgba(10, 16, 44, 0.9);
+  --toolbar-bg: rgba(10, 16, 44, 0.72);
+  --surface: var(--surface-1);
+  --surface-hover: var(--surface-2);
+  --surface-active: var(--surface-3);
+  --url-bg: rgba(255, 255, 255, 0.055);
+  --url-bg-hover: rgba(255, 255, 255, 0.095);
+  --tile-bg: rgba(255, 255, 255, 0.05);
+  --tile-bg-hover: rgba(255, 255, 255, 0.09);
+  --tile-border: var(--line);
+  --tile-active-bg: rgba(255, 255, 255, 0.13);
+  --tile-active-border: color-mix(in srgb, var(--accent) 55%, rgba(255, 255, 255, 0.2));
+  --tile-active-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent), 0 6px 18px rgba(2, 4, 18, 0.45);
+  --tab-active-bg: rgba(255, 255, 255, 0.115);
+  --tab-active-border: rgba(255, 255, 255, 0.1);
+  --tab-active-shadow: 0 2px 10px rgba(2, 4, 18, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --divider-color: var(--line);
+  --border: var(--line);
+  --border-strong: var(--line-strong);
+  --fg: var(--ink);
+  --fg-soft: rgba(238, 241, 255, 0.84);
+  --muted: var(--ink-muted);
+  --danger: #ff6b7a;
+  --backdrop: rgba(3, 6, 20, 0.5);
+  --shadow: 0 8px 24px rgba(2, 4, 18, 0.4);
+  --shadow-lg: var(--shadow-pop);
   --focus-ring: color-mix(in srgb, var(--accent) 82%, white);
   --accent-soft: color-mix(in srgb, var(--accent) 22%, transparent);
   --accent-border: color-mix(in srgb, var(--accent) 52%, transparent);
   --grain-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140' viewBox='0 0 140 140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
-}
-
-:root[data-theme="light"] {
-  --bg: #eef2f5;
-  --bg-elevated: rgba(252, 253, 255, 0.94);
-  --sidebar-bg: rgba(255, 255, 255, 0.18);
-  --sidebar-overlay-bg: rgba(248, 251, 252, 0.78);
-  --toolbar-bg: rgba(250, 252, 254, 0.82);
-  --surface: rgba(15, 23, 42, 0.05);
-  --surface-hover: rgba(15, 23, 42, 0.085);
-  --surface-active: rgba(15, 23, 42, 0.13);
-  --url-bg: rgba(255, 255, 255, 0.54);
-  --url-bg-hover: rgba(255, 255, 255, 0.78);
-  --tile-bg: rgba(255, 255, 255, 0.56);
-  --tile-bg-hover: rgba(255, 255, 255, 0.82);
-  --tile-border: rgba(15, 23, 42, 0.07);
-  --tile-active-bg: rgba(255, 255, 255, 0.92);
-  --tile-active-border: rgba(15, 23, 42, 0.12);
-  --tile-active-shadow: 0 2px 8px rgba(15, 23, 42, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --tab-active-bg: rgba(255, 255, 255, 0.88);
-  --tab-active-border: rgba(15, 23, 42, 0.08);
-  --tab-active-shadow: 0 1px 4px rgba(15, 23, 42, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  --divider-color: rgba(15, 23, 42, 0.1);
-  --border: rgba(15, 23, 42, 0.1);
-  --border-strong: rgba(15, 23, 42, 0.18);
-  --fg: #141923;
-  --fg-soft: rgba(20, 25, 35, 0.84);
-  --muted: rgba(20, 25, 35, 0.58);
-  --danger: #d93848;
-  --backdrop: rgba(15, 23, 42, 0.28);
-  --shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
-  --shadow-lg: 0 22px 56px rgba(15, 23, 42, 0.22);
-  --focus-ring: var(--accent);
-  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
-  --accent-border: color-mix(in srgb, var(--accent) 46%, transparent);
 }
 
 *,
@@ -112,20 +77,9 @@ body {
   font-family: var(--font-sans);
   font-size: var(--font-size);
   color: var(--fg);
-  background: var(--ws-gradient);
+  background-color: var(--space-navy);
   user-select: none;
   -webkit-font-smoothing: antialiased;
-}
-
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  background-image: var(--grain-svg);
-  background-repeat: repeat;
-  opacity: var(--grain);
-  pointer-events: none;
-  z-index: 0;
 }
 
 button,
@@ -216,6 +170,7 @@ body.compact.sidebar-peek #compact-hotzone {
   gap: 9px;
   background: var(--sidebar-bg);
   flex-shrink: 0;
+  container: sidebar / inline-size;
   transition: transform var(--dur) var(--ease), opacity var(--dur) var(--ease);
 }
 
@@ -268,26 +223,78 @@ body.compact .sidebar-resizer {
   align-items: center;
   justify-content: space-between;
   gap: var(--gap-xs);
-  min-height: 28px;
+  min-height: 30px;
+  margin: -4px -2px 0 0;
 }
 
 .sidebar-view-controls,
-.nav-controls {
+.nav-controls,
+.win-controls {
   display: flex;
   align-items: center;
   gap: 2px;
 }
 
+.win-btn {
+  width: 30px;
+  height: 26px;
+  border-radius: var(--r-xs);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+  transition: background-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+
+.win-btn .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.win-btn:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.win-btn.win-close:hover {
+  background: #e5484d;
+  color: #fff;
+}
+
+body.window-blurred .win-btn,
+body.window-blurred .sidebar-view-controls {
+  opacity: 0.55;
+}
+
+.url-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.url-row .nav-controls .icon-btn {
+  width: 26px;
+}
+
+@container sidebar (max-width: 214px) {
+  .url-row .nav-controls {
+    display: none;
+  }
+}
+
 .url-bar {
+  flex: 1;
+  min-width: 0;
   width: 100%;
   height: 32px;
   display: flex;
   align-items: center;
   gap: 7px;
   padding: 0 10px;
-  border-radius: 9px;
+  border-radius: var(--r-sm);
   background: var(--url-bg);
   border: 1px solid var(--tile-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   text-align: left;
   transition: transform var(--dur) var(--ease), opacity var(--dur) var(--ease);
 }
@@ -341,11 +348,11 @@ body.compact .sidebar-resizer {
 }
 
 .essential-tile {
-  height: 46px;
+  height: 44px;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 12px;
+  border-radius: var(--r-md);
   background: var(--tile-bg);
   border: 1px solid var(--tile-border);
   transition: transform var(--dur) var(--ease), opacity var(--dur) var(--ease);
@@ -603,7 +610,7 @@ body.compact .sidebar-resizer {
 }
 
 .tab-item.active {
-  background: var(--tab-active-bg);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 14%, transparent), transparent 70%), var(--tab-active-bg);
   border-color: var(--tab-active-border);
   box-shadow: var(--tab-active-shadow);
   color: var(--fg);
@@ -824,8 +831,7 @@ body.compact .sidebar-resizer {
   align-items: center;
   justify-content: space-between;
   gap: var(--gap-sm);
-  padding-top: 8px;
-  border-top: 1px solid var(--divider-color);
+  padding-top: 6px;
   flex-shrink: 0;
 }
 
@@ -866,9 +872,9 @@ body.compact .sidebar-resizer {
 
 .ws-dot.active {
   opacity: 1;
-  background: var(--tab-active-bg);
+  background: color-mix(in srgb, var(--dot-accent, var(--accent)) 18%, rgba(255, 255, 255, 0.06));
   color: var(--dot-accent, var(--accent));
-  box-shadow: var(--tab-active-shadow);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dot-accent, var(--accent)) 40%, transparent);
 }
 
 .sidebar-tools {

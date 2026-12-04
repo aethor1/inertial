@@ -4,6 +4,13 @@ const ICONS = {
   reload: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
   plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
   close: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  winMin: '<path d="M6 12h12"/>',
+  winMax: '<rect width="12" height="12" x="6" y="6" rx="2.5"/>',
+  winRestore: '<rect width="10" height="10" x="5" y="9" rx="2"/><path d="M9 9V7.5A2.5 2.5 0 0 1 11.5 5H16.5A2.5 2.5 0 0 1 19 7.5V12.5A2.5 2.5 0 0 1 16.5 15H15"/>',
+  winClose: '<path d="m7 7 10 10"/><path d="M17 7 7 17"/>',
+  planet: '<circle cx="12" cy="12" r="5.5"/><path d="M4.6 15.8C2.6 17.7 1.9 19.4 2.6 20.2c1.3 1.4 6.4-1.3 11.2-6.1s7.5-9.9 6.1-11.2c-.8-.7-2.5 0-4.4 2"/>',
+  rocket: '<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>',
+  orbit: '<circle cx="12" cy="12" r="3"/><circle cx="19" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><path d="M10.4 21.9a10 10 0 0 0 9.941-15.416"/><path d="M13.5 2.1a10 10 0 0 0-9.841 15.416"/>',
   chevronRight: '<path d="m9 18 6-6-6-6"/>',
   chevronDown: '<path d="m6 9 6 6 6-6"/>',
   more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
@@ -52,7 +59,10 @@ export const WORKSPACE_ICONS = [
   "globe",
   "music",
   "flame",
-  "layers"
+  "layers",
+  "planet",
+  "rocket",
+  "orbit"
 ];
 
 export function svgMarkup(name, className = "") {

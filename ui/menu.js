@@ -4,8 +4,30 @@ let activeMenu = null;
 let returnFocusEl = null;
 let activeAnchorEl = null;
 
+let holesObserver = null;
+
 function getMenuRoot() {
   return document.getElementById("menu-root");
+}
+
+function reportMenuHoles() {
+  const root = getMenuRoot();
+  const rects = [];
+  if (root && !root.hidden) {
+    for (const panel of root.querySelectorAll(".menu-panel")) {
+      const r = panel.getBoundingClientRect();
+      if (r.width && r.height) {
+        rects.push({ x: r.left - 14, y: r.top - 10, width: r.width + 28, height: r.height + 28, radius: 16 });
+      }
+    }
+  }
+  window.dispatchEvent(new CustomEvent("inertial:holes", { detail: { source: "menu", rects } }));
+}
+
+function watchMenuHoles(root) {
+  if (holesObserver) return;
+  holesObserver = new MutationObserver(() => requestAnimationFrame(reportMenuHoles));
+  holesObserver.observe(root, { childList: true, attributes: true, attributeFilter: ["hidden", "style"], subtree: true });
 }
 
 export function closeMenu(restoreFocus = false) {
@@ -220,6 +242,7 @@ export function openMenu(items, x, y, anchorEl = null) {
     activeAnchorEl.setAttribute("aria-expanded", "true");
   }
 
+  watchMenuHoles(root);
   const panel = buildPanel(items, false);
   root.hidden = false;
   root.appendChild(panel);
