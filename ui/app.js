@@ -2191,10 +2191,13 @@ function boot() {
     window.inertial.on("power", (power) => {
       document.body.classList.toggle("battery-saver", Boolean(power?.batterySaver));
     });
-    send({ cmd: "mods.list" });
   }
 
   reportLayout(true);
 }
 
-boot();
+if (window.__inertialMockReady) {
+  window.__inertialMockReady.then(boot);
+} else {
+  boot();
+}

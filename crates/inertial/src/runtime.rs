@@ -1165,6 +1165,9 @@ impl Core {
                 self.model.command(value)?;
             }
             "mods.list" => {
+                if !self.ready {
+                    return Ok(json!({}));
+                }
                 self.update_mods();
                 self.emit("mods", &self.mods);
                 return Ok(json!({}));
@@ -2775,15 +2778,15 @@ wrap_load_handler! {
             if !frame.as_ref().is_some_and(|f| f.is_main() != 0) {
                 return;
             }
-            if self.id == "ui" {
-                if let Some(frame) = frame {
-                    frame.execute_java_script(Some(&CefString::from("requestAnimationFrame(()=>requestAnimationFrame(()=>window.cefQuery({request:JSON.stringify({cmd:'internal.ready'}),onSuccess:()=>{},onFailure:()=>{}})))")), None, 0);
-                }
-                return;
-            }
             let Some(frame) = frame else { return; };
             let url = CefString::from(&frame.url()).to_string();
             if !scheme::is_trusted_url(&url) {
+                return;
+            }
+            if self.id == "ui" {
+                later(0, |core| {
+                    let _ = core.command(&json!({"cmd": "internal.ready"}));
+                });
                 return;
             }
             let id = self.id.clone();

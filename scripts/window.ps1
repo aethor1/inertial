@@ -1,6 +1,7 @@
 param(
     [string]$Exe = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\Inertial\inertial.exe'),
-    [string]$ProfileDir = (Join-Path $env:TEMP ('inertial-window-' + [guid]::NewGuid().ToString('N').Substring(0, 8)))
+    [string]$ProfileDir = (Join-Path $env:TEMP ('inertial-window-' + [guid]::NewGuid().ToString('N').Substring(0, 8))),
+    [switch]$Keep
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,11 +30,12 @@ function Wait-For([scriptblock]$Cond, [string]$Msg) {
 }
 function SysCommand([int]$Code) { $null = [W.U]::SendMessage($script:hwnd, 0x0112, [IntPtr]$Code, [IntPtr]::Zero) }
 
-New-Item -ItemType Directory -Force $ProfileDir | Out-Null
 $oldHome = $env:INERTIAL_HOME
-$env:INERTIAL_HOME = $ProfileDir
-$p = Start-Process -FilePath $Exe -PassThru
+$p = $null
 try {
+    New-Item -ItemType Directory -Force $ProfileDir | Out-Null
+    $env:INERTIAL_HOME = $ProfileDir
+    $p = Start-Process -FilePath $Exe -PassThru
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         $p.Refresh()
@@ -72,8 +74,12 @@ try {
 }
 catch { $results.Add([pscustomobject]@{ Step = 'harness'; Result = 'FAIL'; Detail = $_.Exception.Message }) }
 finally {
-    if (-not $p.HasExited) { cmd /c "taskkill /T /F /PID $($p.Id) >nul 2>&1" }
+    if ($p -and -not $p.HasExited) { cmd /c "taskkill /T /F /PID $($p.Id) >nul 2>&1" }
     $env:INERTIAL_HOME = $oldHome
+    if (-not $Keep -and (Test-Path -LiteralPath $ProfileDir)) {
+        Start-Sleep -Milliseconds 300
+        Remove-Item -LiteralPath $ProfileDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $failed = @($results | Where-Object { $_.Result -eq 'FAIL' }).Count

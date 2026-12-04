@@ -96,24 +96,27 @@ jobs:
             $dir = "$env:RUNNER_TEMP\smoke-$run"
             pwsh -File scripts/smoke.ps1 -ProfileDir $dir -Keep 2>&1 | Tee-Object -FilePath "smoke-out/smoke-$run.txt"
             if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
-            $text = Get-Content -Raw "smoke-out/smoke-$run.txt"
+            $text = if (Test-Path "smoke-out/smoke-$run.txt") { [string](Get-Content -Raw "smoke-out/smoke-$run.txt") } else { '' }
             $fresh = [regex]::Match($text, 'cold start \(fresh profile\)\s+PASS\s+wall (\d+) ms').Groups[1].Value
             $restore = [regex]::Match($text, 'cold start \(restore\)\s+PASS\s+wall (\d+) ms').Groups[1].Value
             "fresh${run}_ms=$fresh" >> $env:GITHUB_OUTPUT
             "restore${run}_ms=$restore" >> $env:GITHUB_OUTPUT
-            Get-ChildItem $dir -File | Where-Object { $_.Extension -in '.log', '.txt' } | ForEach-Object { Copy-Item $_.FullName "smoke-out/run$run-$($_.Name)" }
+            if (Test-Path $dir) {
+              Get-ChildItem $dir -File | Where-Object { $_.Extension -in '.log', '.txt' } | ForEach-Object { Copy-Item $_.FullName "smoke-out/run$run-$($_.Name)" }
+            }
             $boot = Get-ChildItem smoke-out -Filter "run$run-*.log" | Get-Content | Select-String '^(boot|ready)'
             $summary += @("### Run ${run}: fresh profile **$fresh ms**, restore **$restore ms**", '', '```', $text.Trim(), '', ($boot -join "`n"), '```', '')
           }
           $summary -join "`n" >> $env:GITHUB_STEP_SUMMARY
           exit $code
       - name: Window controls
-        if: always() && steps.smoke.outcome != 'skipped'
+        if: ${{ !cancelled() && steps.smoke.outcome != 'skipped' }}
         run: |
           New-Item -ItemType Directory -Force smoke-out | Out-Null
           pwsh -File scripts/window.ps1 2>&1 | Tee-Object -FilePath smoke-out/window.txt
           $code = $LASTEXITCODE
-          @('## Window controls', '', '```', (Get-Content -Raw smoke-out/window.txt).Trim(), '```') -join "`n" >> $env:GITHUB_STEP_SUMMARY
+          $text = if (Test-Path smoke-out/window.txt) { [string](Get-Content -Raw smoke-out/window.txt) } else { '' }
+          @('## Window controls', '', '```', $text.Trim(), '```') -join "`n" >> $env:GITHUB_STEP_SUMMARY
           exit $code
       - uses: actions/upload-artifact@v5
         if: always()

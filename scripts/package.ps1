@@ -53,8 +53,18 @@ try {
         $cefLine = Get-Content -LiteralPath $output.FullName | Where-Object { $_ -like 'cargo::metadata=CEF_DIR=*' } | Select-Object -Last 1
         if (-not $cefLine) { throw "No CEF_DIR metadata in $($output.FullName)" }
         $cefDir = $cefLine.Substring('cargo::metadata=CEF_DIR='.Length)
-    } elseif ($env:CEF_PATH) {
-        $cefDir = (Get-ChildItem -LiteralPath $env:CEF_PATH -Recurse -File -Filter libcef.dll | Select-Object -First 1).DirectoryName
+    } elseif ($env:CEF_PATH -and (Test-Path -LiteralPath $env:CEF_PATH)) {
+        $fullMetaJson = & cargo metadata --format-version 1
+        if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
+        $cefPkg = ($fullMetaJson | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'cef-dll-sys' } | Select-Object -First 1
+        $cefVer = if ($cefPkg) { ($cefPkg.version -split '\+', 2)[-1] } else { $null }
+        $cefDlls = @(Get-ChildItem -LiteralPath $env:CEF_PATH -Recurse -File -Filter libcef.dll | Sort-Object LastWriteTimeUtc -Descending)
+        $cefDll = if ($cefVer) {
+            $verPattern = "(^|[\\/._-])$([regex]::Escape($cefVer))($|[\\/+_-])"
+            $cefDlls | Where-Object { $_.DirectoryName -match $verPattern } | Select-Object -First 1
+        }
+        if (-not $cefDll) { $cefDll = $cefDlls | Select-Object -First 1 }
+        if ($cefDll) { $cefDir = $cefDll.DirectoryName }
     }
     if (-not $cefDir) { throw "No cef-dll-sys build output found in $profileDir and no libcef.dll under CEF_PATH" }
     foreach ($name in 'libcef.dll', 'icudtl.dat') {
