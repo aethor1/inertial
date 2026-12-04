@@ -1,10 +1,88 @@
 import { WORKSPACE_ICONS, createFavicon, createIcon } from "./icons.js";
 
+const HOLE_SHADOW_PAD = 24;
+
 let currentOverlay = null;
+let closingOverlay = null;
+let overlaySeq = 0;
 let lastState = null;
 let lastMods = [];
 let sendFn = () => {};
 let handlers = {};
+
+function dispatchHoles(source, rects) {
+  window.dispatchEvent(
+    new CustomEvent("inertial:holes", {
+      detail: { source, rects }
+    })
+  );
+}
+
+function computeHoleRect(dialogEl, pad = HOLE_SHADOW_PAD) {
+  if (!dialogEl || !dialogEl.isConnected) return null;
+  const w = dialogEl.offsetWidth;
+  const h = dialogEl.offsetHeight;
+  if (w <= 0 || h <= 0) return null;
+  let x = dialogEl.offsetLeft;
+  let y = dialogEl.offsetTop;
+  let parent = dialogEl.offsetParent;
+  while (parent && parent !== document.body && parent !== document.documentElement) {
+    x += parent.offsetLeft;
+    y += parent.offsetTop;
+    parent = parent.offsetParent;
+  }
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+  const rx = Math.max(0, Math.round(x - pad));
+  const ry = Math.max(0, Math.round(y - pad));
+  const right = Math.min(vw, Math.round(x + w + pad));
+  const bottom = Math.min(vh, Math.round(y + h + pad));
+  const width = Math.max(0, right - rx);
+  const height = Math.max(0, bottom - ry);
+  if (width <= 0 || height <= 0) return null;
+  const rawRadius = parseFloat(getComputedStyle(dialogEl).borderTopLeftRadius) || 16;
+  const radius = Math.min(Math.round(rawRadius + pad), Math.floor(Math.min(width, height) / 2));
+  return { x: rx, y: ry, width, height, radius };
+}
+
+function parseTransitionDurationMs(node) {
+  const cs = getComputedStyle(node);
+  if (cs.transitionProperty === "none") return 0;
+  const durs = (cs.transitionDuration || "0s").split(",");
+  const delays = (cs.transitionDelay || "0s").split(",");
+  let maxMs = 0;
+  for (let i = 0; i < durs.length; i++) {
+    const durStr = durs[i].trim();
+    const delStr = delays[i % delays.length].trim();
+    const d = parseFloat(durStr) || 0;
+    const del = parseFloat(delStr) || 0;
+    const durMs = durStr.endsWith("ms") ? d : d * 1000;
+    const delMs = delStr.endsWith("ms") ? del : del * 1000;
+    const total = durMs + delMs;
+    if (total > maxMs) maxMs = total;
+  }
+  return maxMs;
+}
+
+function cleanupOverlayObservers(entry) {
+  if (!entry) return;
+  if (entry.openRaf) {
+    cancelAnimationFrame(entry.openRaf);
+    entry.openRaf = 0;
+  }
+  if (entry.holeRaf) {
+    cancelAnimationFrame(entry.holeRaf);
+    entry.holeRaf = 0;
+  }
+  if (entry.resizeObserver) {
+    entry.resizeObserver.disconnect();
+    entry.resizeObserver = null;
+  }
+  if (entry.onWindowResize) {
+    window.removeEventListener("resize", entry.onWindowResize);
+    entry.onWindowResize = null;
+  }
+}
 
 export function initPanels(send, panelHandlers) {
   sendFn = send;
@@ -16,16 +94,71 @@ export function isOverlayOpen() {
 }
 
 export function closeOverlay(restoreFocus = true) {
-  const target = currentOverlay?.returnFocusEl || null;
-  const root = document.getElementById("overlay-root");
-  if (root) {
-    root.textContent = "";
-    root.hidden = true;
-  }
+  const entry = currentOverlay;
+  if (!entry) return;
   currentOverlay = null;
-  if (restoreFocus && target && target.isConnected && typeof target.focus === "function") {
-    target.focus();
+  entry.closing = true;
+  cleanupOverlayObservers(entry);
+
+  const shouldRestoreFocus = restoreFocus !== false;
+  const target = entry.returnFocusEl || null;
+  const root = document.getElementById("overlay-root");
+  const seq = entry.seq;
+  let done = false;
+  let fallbackTimer = 0;
+
+  const finalize = (clearDomAndHole) => {
+    if (done) return;
+    done = true;
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = 0;
+    }
+    entry.dialog.removeEventListener("transitionend", onTransitionEnd);
+    if (closingOverlay && closingOverlay.seq === seq) {
+      closingOverlay = null;
+    }
+    if (clearDomAndHole) {
+      if (root && overlaySeq === seq) {
+        root.textContent = "";
+        root.hidden = true;
+      }
+      dispatchHoles(entry.holeSource, []);
+      if (shouldRestoreFocus && target && target.isConnected && typeof target.focus === "function") {
+        target.focus();
+      }
+    }
+  };
+
+  const onTransitionEnd = (ev) => {
+    if (ev.target !== entry.dialog) return;
+    if (ev.propertyName !== "opacity" && ev.propertyName !== "transform") return;
+    finalize(true);
+  };
+
+  const wasOpen = entry.backdrop.classList.contains("is-open");
+  entry.backdrop.classList.remove("is-open");
+  entry.backdrop.classList.add("is-closing");
+
+  const durationMs = wasOpen ? parseTransitionDurationMs(entry.dialog) : 0;
+  if (durationMs <= 0) {
+    finalize(true);
+    return;
   }
+
+  closingOverlay = {
+    seq,
+    entry,
+    cancel(nextHoleSource) {
+      finalize(false);
+      if (entry.holeSource !== nextHoleSource) {
+        dispatchHoles(entry.holeSource, []);
+      }
+    }
+  };
+
+  entry.dialog.addEventListener("transitionend", onTransitionEnd);
+  fallbackTimer = setTimeout(() => finalize(true), Math.ceil(durationMs) + 60);
 }
 
 export function syncPanelsState(state) {
@@ -76,16 +209,35 @@ function getFocusableElements(container) {
 
 function mountOverlay(type, dialogEl) {
   const root = document.getElementById("overlay-root");
-  if (!root) return;
-  const prevFocus = currentOverlay
-    ? currentOverlay.returnFocusEl
-    : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
+  if (!root) return null;
+
+  const holeSource = type === "palette" ? "palette" : "overlay";
+  let prevFocus = null;
+
+  if (currentOverlay) {
+    prevFocus = currentOverlay.returnFocusEl;
+    const prevSource = currentOverlay.holeSource;
+    cleanupOverlayObservers(currentOverlay);
+    currentOverlay = null;
+    if (prevSource !== holeSource) {
+      dispatchHoles(prevSource, []);
+    }
+  } else if (closingOverlay) {
+    prevFocus = closingOverlay.entry.returnFocusEl;
+    closingOverlay.cancel(holeSource);
+  } else {
+    prevFocus = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+  }
+
+  const seq = ++overlaySeq;
 
   root.textContent = "";
   root.hidden = false;
 
+  dialogEl.classList.add("overlay-dialog");
+
   const backdrop = document.createElement("div");
-  backdrop.className = "overlay-backdrop";
+  backdrop.className = type === "palette" ? "overlay-backdrop overlay-palette" : "overlay-backdrop";
   backdrop.addEventListener("pointerdown", (ev) => {
     if (ev.target === backdrop) closeOverlay();
   });
@@ -112,8 +264,56 @@ function mountOverlay(type, dialogEl) {
   backdrop.appendChild(dialogEl);
   root.appendChild(backdrop);
 
-  currentOverlay = { type, dialog: dialogEl, returnFocusEl: prevFocus };
-  return currentOverlay;
+  const entry = {
+    seq,
+    type,
+    holeSource,
+    backdrop,
+    dialog: dialogEl,
+    returnFocusEl: prevFocus,
+    closing: false,
+    lastHoleKey: "",
+    openRaf: 0,
+    holeRaf: 0,
+    resizeObserver: null,
+    onWindowResize: null
+  };
+
+  const syncHole = () => {
+    if (overlaySeq !== seq || entry.closing) return;
+    const rect = computeHoleRect(dialogEl, HOLE_SHADOW_PAD);
+    if (!rect) return;
+    const key = `${rect.x},${rect.y},${rect.width},${rect.height},${rect.radius}`;
+    if (key === entry.lastHoleKey) return;
+    entry.lastHoleKey = key;
+    dispatchHoles(holeSource, [rect]);
+  };
+
+  const scheduleHoleSync = () => {
+    if (entry.holeRaf || overlaySeq !== seq || entry.closing) return;
+    entry.holeRaf = requestAnimationFrame(() => {
+      entry.holeRaf = 0;
+      syncHole();
+    });
+  };
+
+  if (typeof ResizeObserver === "function") {
+    entry.resizeObserver = new ResizeObserver(scheduleHoleSync);
+    entry.resizeObserver.observe(dialogEl);
+  }
+  entry.onWindowResize = scheduleHoleSync;
+  window.addEventListener("resize", entry.onWindowResize);
+
+  entry.openRaf = requestAnimationFrame(() => {
+    entry.openRaf = 0;
+    if (overlaySeq !== seq || entry.closing) return;
+    syncHole();
+    void dialogEl.offsetWidth;
+    backdrop.classList.add("is-open");
+  });
+
+  currentOverlay = entry;
+  return entry;
 }
 
 export function openPalette(state, initialQuery = "", options = {}) {
