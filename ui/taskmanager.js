@@ -370,10 +370,30 @@ function createRowEntry(pid) {
   });
 
   btnKill.addEventListener("click", () => {
+    const kind = entry.row ? entry.row.kind : "";
+    if (!killable(kind)) return;
+    if (kind !== "tab" && !btnKill.classList.contains("armed")) {
+      btnKill.classList.add("armed");
+      btnKill.textContent = "Confirm";
+      return;
+    }
+    disarmKill(btnKill);
     send({ cmd: "taskmgr.kill", pid: entry.pid });
   });
 
+  btnKill.addEventListener("blur", () => disarmKill(btnKill));
+
   return entry;
+}
+
+function killable(kind) {
+  return kind !== "browser" && kind !== "ui";
+}
+
+function disarmKill(btn) {
+  if (!btn.classList.contains("armed")) return;
+  btn.classList.remove("armed");
+  btn.textContent = "End";
 }
 
 function updateRowEntry(entry, row) {
@@ -459,8 +479,11 @@ function updateRowEntry(entry, row) {
     setAttr(entry.btnWake, "title", row.sleep === "live" ? "Tab is already awake" : "Wake tab");
   }
 
-  setAttr(entry.btnKill, "aria-label", `End process ${displayName} (PID ${row.pid})`);
-  setAttr(entry.btnKill, "title", `End process (PID ${row.pid})`);
+  const canKill = killable(row.kind);
+  entry.btnKill.disabled = !canKill;
+  if (!canKill) disarmKill(entry.btnKill);
+  setAttr(entry.btnKill, "aria-label", canKill ? `End process ${displayName} (PID ${row.pid})` : `${displayName} cannot be ended`);
+  setAttr(entry.btnKill, "title", canKill ? (row.kind === "tab" ? `End process (PID ${row.pid})` : `End process (PID ${row.pid}), click twice to confirm`) : "Ending this process would close Inertial");
 }
 
 function sortValue(row, col) {

@@ -45,7 +45,7 @@ function renderStatus() {
   toggleLabel.textContent = enabled ? "Enabled" : "Disabled";
   toggleBtn.classList.toggle("on", enabled);
   toggleBtn.setAttribute("aria-checked", String(enabled));
-  pipeEl.textContent = pipeName || (enabled ? "Listening..." : "Not active");
+  pipeEl.textContent = enabled ? pipeName || "Listening..." : "Not active";
 }
 
 function renderWindows() {
@@ -171,6 +171,7 @@ function applyAgentPayload(data) {
 toggleBtn.addEventListener("click", () => {
   const next = !enabled;
   enabled = next;
+  if (!next) pipeName = "";
   renderStatus();
   inertial.send({ cmd: "agent.toggle", enabled: next });
 });

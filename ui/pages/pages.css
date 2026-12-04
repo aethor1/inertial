@@ -515,6 +515,10 @@ button,
   gap: 4px;
 }
 
+.status-headings > .pill {
+  align-self: flex-start;
+}
+
 .status-title {
   margin: 0;
   font-size: 18px;
