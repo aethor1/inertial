@@ -39,6 +39,40 @@ pub fn is_trusted_url(url: &str) -> bool {
     )
 }
 
+pub fn is_inertial_url(url: &str) -> bool {
+    url.trim_start()
+        .get(..9)
+        .is_some_and(|head| head.eq_ignore_ascii_case("inertial:"))
+}
+
+pub fn is_shell_url(url: &str) -> bool {
+    let trimmed = url.trim_start();
+    let Some(tail) = trimmed
+        .get(..11)
+        .filter(|head| head.eq_ignore_ascii_case("inertial://"))
+        .map(|_| &trimmed[11..])
+    else {
+        return false;
+    };
+    let raw = tail.split(['?', '#']).next().unwrap_or("");
+    let (host, rest) = match raw.split_once('/') {
+        Some((h, r)) => (h, r),
+        None => (raw, ""),
+    };
+    if !host.eq_ignore_ascii_case("ui") {
+        return false;
+    }
+    let Some(path) = decode_path(rest) else {
+        return true;
+    };
+    let mut parts = path.components();
+    !(parts
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(|first| first.eq_ignore_ascii_case("pages"))
+        && parts.next().is_some())
+}
+
 fn decode_path(raw: &str) -> Option<PathBuf> {
     let mut decoded = Vec::new();
     let bytes = raw.as_bytes();
@@ -268,5 +302,28 @@ mod tests {
         assert!(super::is_trusted_url("inertial://sleeping?id=t1"));
         assert!(!super::is_trusted_url("https://example.com"));
         assert!(!super::is_trusted_url("inertial://unknown/page.html"));
+    }
+
+    #[test]
+    fn identifies_inertial_and_shell_urls() {
+        assert!(super::is_inertial_url("inertial://ui/index.html"));
+        assert!(super::is_inertial_url("  INERTIAL://taskmanager"));
+        assert!(super::is_inertial_url("inertial:ui"));
+        assert!(!super::is_inertial_url("https://inertial.example"));
+
+        assert!(super::is_shell_url("inertial://ui"));
+        assert!(super::is_shell_url("inertial://ui/"));
+        assert!(super::is_shell_url("inertial://ui/index.html"));
+        assert!(super::is_shell_url("  INERTIAL://UI/index.html?x=1"));
+        assert!(super::is_shell_url("inertial://ui/pages/%2e%2e/index.html"));
+        assert!(super::is_shell_url("inertial://ui/pages"));
+        assert!(!super::is_shell_url(
+            "inertial://ui/pages/sleeping.html?id=t1"
+        ));
+        assert!(!super::is_shell_url(
+            "inertial://ui/pages/error.html?code=-106"
+        ));
+        assert!(!super::is_shell_url("inertial://newtab"));
+        assert!(!super::is_shell_url("https://example.com"));
     }
 }
