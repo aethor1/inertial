@@ -188,14 +188,35 @@ function New-StartInfo([string]$Exe, [string[]]$Arguments, [string]$Profile, [bo
     return $info
 }
 
+function Split-UrlBatches([string]$Exe, [string[]]$BaseArgs, [string[]]$Pages, [int]$MaxChars = 24000) {
+    $baseLen = (Quote-Argument $Exe).Length
+    foreach ($arg in $BaseArgs) { $baseLen += 1 + (Quote-Argument $arg).Length }
+    $batches = New-Object 'Collections.Generic.List[string[]]'
+    $current = New-Object 'Collections.Generic.List[string]'
+    $len = $baseLen
+    foreach ($page in $Pages) {
+        $add = 1 + (Quote-Argument $page).Length
+        if ($current.Count -gt 0 -and $len + $add -gt $MaxChars) {
+            $batches.Add($current.ToArray())
+            $current = New-Object 'Collections.Generic.List[string]'
+            $len = $baseLen
+        }
+        $current.Add($page)
+        $len += $add
+    }
+    if ($current.Count -gt 0) { $batches.Add($current.ToArray()) }
+    return ,$batches
+}
+
 function New-Launch([string]$Name, [string]$Exe, [string[]]$Pages) {
     $profile = Join-Path ([IO.Path]::GetTempPath()) ('inertial-bench-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($profile)
-    return [pscustomobject]@{ Name = $Name; Exe = $Exe; Pages = $Pages; Profile = $profile; Process = $null; Started = $null; Known = @{}; Clock = $null }
+    return [pscustomobject]@{ Name = $Name; Exe = $Exe; Pages = $Pages; PendingBatches = (New-Object 'Collections.Generic.List[string[]]'); Profile = $profile; Process = $null; Started = $null; Known = @{}; Clock = $null }
 }
 
 function Start-Launch($Launch) {
     $arguments = @()
+    $Launch.PendingBatches = New-Object 'Collections.Generic.List[string[]]'
     if ($Launch.Name -eq 'Inertial') {
         Assert-InertialAvailable
         if ($Launch.Pages.Count) {
@@ -215,7 +236,14 @@ function Start-Launch($Launch) {
             [IO.File]::WriteAllText((Join-Path $data 'session.json'), ($state | ConvertTo-Json -Depth 12 -Compress), $utf8)
         }
     } else {
-        $arguments = @("--user-data-dir=$($Launch.Profile)", '--no-first-run', '--no-default-browser-check') + $Launch.Pages
+        $baseArgs = @("--user-data-dir=$($Launch.Profile)", '--no-first-run', '--no-default-browser-check')
+        $batches = Split-UrlBatches $Launch.Exe $baseArgs $Launch.Pages
+        if ($batches.Count -gt 0) {
+            $arguments = $baseArgs + $batches[0]
+            for ($b = 1; $b -lt $batches.Count; $b++) { $Launch.PendingBatches.Add($batches[$b]) }
+        } else {
+            $arguments = $baseArgs
+        }
     }
     $info = New-StartInfo $Launch.Exe $arguments $Launch.Profile ($Launch.Name -eq 'Inertial')
     $process = New-Object Diagnostics.Process
@@ -225,6 +253,27 @@ function Start-Launch($Launch) {
     $Launch.Clock = [Diagnostics.Stopwatch]::StartNew()
     if (-not $process.Start()) { throw 'Process.Start failed.' }
     $Launch.Known[$process.Id] = $process.StartTime.ToUniversalTime().Ticks
+}
+
+function Open-RemainingPages($Launch) {
+    $baseArgs = @("--user-data-dir=$($Launch.Profile)", '--no-first-run', '--no-default-browser-check')
+    foreach ($batch in $Launch.PendingBatches) {
+        if ($Launch.Process.HasExited) { throw 'Launched browser exited before all URL batches opened.' }
+        $info = New-StartInfo $Launch.Exe ($baseArgs + $batch) $Launch.Profile $false
+        $process = New-Object Diagnostics.Process
+        $process.StartInfo = $info
+        $started = $false
+        try {
+            $started = $process.Start()
+            if (-not $started) { throw 'Batch URL launch failed.' }
+            if (-not $process.WaitForExit(30000)) { throw 'Batch URL forwarder timed out after 30 seconds.' }
+        } finally {
+            if ($started -and -not $process.HasExited) {
+                try { $process.Kill(); [void]$process.WaitForExit(5000) } catch { }
+            }
+            $process.Dispose()
+        }
+    }
 }
 
 function Get-Tree($Launch) {
@@ -554,6 +603,7 @@ foreach ($name in $Targets) {
             Start-Launch $launch
             $null = Wait-Window $launch
             if ($name -eq 'Inertial') { Wake-InertialTabs $launch }
+            elseif ($launch.PendingBatches.Count) { Open-RemainingPages $launch }
             Wait-Idle $launch $settle
             $metrics = Measure-Launch $launch
             Add-Row $name $case $null $metrics "settle=$($settle)s"

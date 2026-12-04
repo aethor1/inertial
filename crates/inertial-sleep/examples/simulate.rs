@@ -89,6 +89,7 @@ struct Tab {
 struct World {
     tabs: Vec<Tab>,
     spikes: Vec<(u64, u64, u64)>,
+    hoard: bool,
 }
 
 fn awake(t: u64) -> bool {
@@ -339,14 +340,13 @@ fn build_world(seed: u64, counts: [usize; 8], research_hosts: usize, hoard: bool
                     })
                 }
                 Kind::Research => {
-                    opened = START + rng.range(0.0, 7.0 * DAY as f64 - 4.0 * HOUR as f64) as u64;
-                    opened = rng.morning(opened);
-                    let mut v = vec![opened];
-                    if hoard {
-                        opened = START;
-                    }
+                    let first =
+                        START + rng.range(0.0, 7.0 * DAY as f64 - 4.0 * HOUR as f64) as u64;
+                    let first = rng.morning(first);
+                    opened = if hoard { START } else { first };
+                    let mut v = vec![first];
                     if rng.chance(0.2) {
-                        let back = opened + rng.exp(4.0 * HOUR as f64).max(1800);
+                        let back = first + rng.exp(4.0 * HOUR as f64).max(1800);
                         let back = rng.morning(back);
                         if back < END {
                             v.push(back);
@@ -384,7 +384,11 @@ fn build_world(seed: u64, counts: [usize; 8], research_hosts: usize, hoard: bool
             ));
         }
     }
-    World { tabs, spikes }
+    World {
+        tabs,
+        spikes,
+        hoard,
+    }
 }
 
 fn on_battery(t: u64) -> bool {
@@ -429,7 +433,12 @@ fn replay(w: &World, strategy: &Strategy) -> Stats {
         .flat_map(|(i, t)| t.visits.iter().map(move |&v| (v, i)))
         .collect();
     events.sort_unstable();
-    let mut state = vec![SleepState::Live; n];
+    let initial = if w.hoard {
+        SleepState::Discarded
+    } else {
+        SleepState::Live
+    };
+    let mut state = vec![initial; n];
     let mut last = vec![START; n];
     let mut seen: Vec<Vec<u64>> = vec![Vec::new(); n];
     let mut history = History::default();
@@ -820,6 +829,11 @@ mod tests {
         let hosts: std::collections::HashSet<_> = w.tabs.iter().map(|t| &t.host).collect();
         assert_eq!((w.tabs.len(), hosts.len()), (260, 110));
         assert!(w.tabs.iter().all(|t| t.opened == START));
+        assert!(
+            w.tabs
+                .iter()
+                .all(|t| t.visits.windows(2).all(|p| p[1] > p[0]))
+        );
     }
 
     #[test]
@@ -848,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "unmet: needs prewarm reloads outside the SPEC's AC and <60% memory rule; at matched RAM the policy reaches 0.59-0.62x the timer's regrets on the heavy world, a clairvoyant oracle ~0.36x; see docs/resource-plan.md"]
+    #[ignore = "unmet: needs prewarm reloads outside the SPEC's AC and <60% memory rule; at matched RAM the policy reaches 0.62-0.66x the timer's regrets on the heavy world, a clairvoyant oracle ~0.36x; see docs/resource-plan.md"]
     fn policy_beats_timer() {
         for seed in [SEED, 1, 2, 3, 4, 5] {
             let w = heavy_world(seed);

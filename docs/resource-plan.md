@@ -17,19 +17,19 @@ Target: the owner's normal load (about 260 tabs across ~110 sites, most of them 
 | 4 | Turn off the spare renderer (`--disable-features=SpareRendererForSitePerProcess`) and cap or disable BackForwardCache for background tabs. bfcache keeps the previous page of each tab alive; at 260 tabs that is memory nobody sees. | core | 30-60 MB for the spare renderer; up to one extra page per live tab for bfcache. | Low: slightly slower first navigation after a new tab and slower back/forward. Check the exact bfcache parameter name in the CEF 158 feature list before shipping. |
 | 5 | Make the sleep tick cheap and adaptive. Each 15 s tick samples every process, including PDH GPU counters, which are costly to query. Sample CPU/RAM every tick, GPU every 4th tick or only when a tab is Live and GPU-heavy; stretch the tick to 60 s when nothing changed in the last minute and the system is idle; keep the low-memory event path. | core | Removes a fixed background cost of the browser process itself, which matters most when everything else is asleep. | Low. |
 | 6 | Hide everything when the window is minimized or fully covered. Native occlusion is turned off (`CalculateNativeWinOcclusion`) because the core is meant to handle it: confirm that minimizing calls `was_hidden(true)` on the active tab, split tabs and the UI view, and that the UI view stops its timers and CSS animations. | core + ui | GPU and compositor work drop to near zero while the window is not visible. | Low to medium: must not stop audible or capturing tabs. |
-| 7 | Sleep policy: pinned tabs are now a strong bonus instead of an absolute shield below 90 % memory (done in this PR). | sleep | Pinned tabs unused for hours (overnight) no longer hold RAM. On the simulator, 7 % fewer regret reloads at the same RAM on the 260-tab world, 3.5 % on the 150-tab world, with no extra background reloads. | Low: the first click on a pinned tab after a long break reloads it. |
+| 7 | Sleep policy: pinned tabs are now a strong bonus instead of an absolute shield below 90 % memory (done in this PR). | sleep | Pinned tabs unused for hours (overnight) no longer hold RAM. On the simulator, 6 % fewer regret reloads at the same RAM on the 260-tab world, 3.5 % on the 150-tab world, with no extra background reloads. | Low: the first click on a pinned tab after a long break reloads it. |
 | 8 | Trim the working set of frozen renderers (`EmptyWorkingSet` / `SetProcessWorkingSetSizeEx`) after a tab has been Frozen for a few minutes. Windows compresses the pages instead of dropping them. | core | Lower working set for Frozen tabs without a reload; private bytes unchanged. | Medium: first interaction after wake pages memory back in (tens to hundreds of ms). |
 | 9 | Low-end device mode (`--enable-low-end-device-mode`) when battery saver is on, applied at the next restart. | core | Large renderer and GPU memory savings (smaller tile and image caches, 16-bit tiles). | Medium: visibly lower image quality; needs a restart, so offer it as a setting rather than switching silently. |
 | 10 | `--renderer-process-limit` or relaxing site isolation. | core | Biggest RAM saving on paper (fewer processes). | High: weakens Spectre-class isolation between sites. Not recommended as a default; at most an opt-in. |
 
 ## Sleep policy: what the simulator says
-`crates/inertial-sleep/examples/simulate.rs --heavy` models the owner's habit: 260 tabs, 110 hosts, 164 rarely revisited reference tabs open all week, 16 GB RAM with memory spikes. Regret reloads at the 30 min timer's average RAM, seed `0x1BE771A1`:
+`crates/inertial-sleep/examples/simulate.rs --heavy` models the owner's habit: 260 tabs, 110 hosts, 164 rarely revisited reference tabs open all week (all starting discarded to match lazy restore), 16 GB RAM with memory spikes. Regret reloads at the 30 min timer's average RAM, seed `0x1BE771A1`:
 
 | | regret reloads |
 |---|---:|
-| 30 min timer (6.29 GB) | 3856 |
-| policy before this PR | ~2420 |
-| policy after this PR | ~2260 |
+| 30 min timer (6.18 GB) | 3905 |
+| policy before this PR | ~2590 |
+| policy after this PR | ~2430 |
 | perfect knowledge of the future | ~1400 |
 
-Unseen seeds 1-5: 0.59-0.62x the timer's regrets. The strict bar (0.5x at no more RAM) stays unmet. The only setting that met it reloads tabs in the background before you return to them, including on battery and under memory pressure: about 1100 extra reloads a day and twice the policy's CPU. That costs battery, so it was rejected; `policy_beats_timer` stays ignored with the reason.
+Unseen seeds 1-5: 0.63-0.66x the timer's regrets at matched RAM (default `aggressiveness = 0.5` sits slightly above the 30 min timer's RAM on seeds 1-5: 5.94-6.07 GB vs 5.84-6.02 GB). The strict bar (0.5x at no more RAM) stays unmet. The only setting that met it reloads tabs in the background before you return to them, including on battery and under memory pressure: about 1100 extra reloads a day and twice the policy's CPU. That costs battery, so it was rejected; `policy_beats_timer` stays ignored with the reason.
