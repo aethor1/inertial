@@ -85,7 +85,7 @@ jobs:
       - name: Release build
         run: cargo build --release -p inertial -p inertial-cli --locked
       - name: Package
-        run: pwsh scripts/package.ps1 -SkipBuild
+        run: pwsh scripts/package.ps1
       - name: Smoke
         id: smoke
         run: |
