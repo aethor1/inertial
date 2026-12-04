@@ -1,16 +1,17 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::time::Instant;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-    PdhOpenQueryW, PDH_FMT, PDH_FMT_COUNTERVALUE_0, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
-    PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    PdhAddCounterW, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+    PdhExpandWildCardPathW, PdhGetCounterInfoW, PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PdhRemoveCounter, PDH_COUNTER_INFO_W, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_FMT_LARGE,
+    PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_REFRESHCOUNTERS,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::{
@@ -59,9 +60,13 @@ pub struct Sampler {
     prev: HashMap<u32, Prev>,
     cores: f64,
     query: PDH_HQUERY,
-    engine: PDH_HCOUNTER,
-    dedicated: PDH_HCOUNTER,
-    shared: PDH_HCOUNTER,
+    paths: [Vec<u16>; 3],
+    path_buffer: Vec<u16>,
+    pids: Vec<u32>,
+    next_pids: Vec<u32>,
+    counters: Vec<GpuCounter>,
+    engines: Vec<GpuEngine>,
+    gpu: HashMap<u32, Gpu>,
 }
 
 unsafe impl Send for Sampler {}
@@ -100,36 +105,91 @@ fn pid_of(instance: &str) -> Option<u32> {
     rest[..rest.find('_').unwrap_or(rest.len())].parse().ok()
 }
 
-fn counter_items(counter: PDH_HCOUNTER, fmt: PDH_FMT) -> Vec<(String, PDH_FMT_COUNTERVALUE_0)> {
-    if counter.is_invalid() {
-        return Vec::new();
+struct Counter(PDH_HCOUNTER);
+
+impl Drop for Counter {
+    fn drop(&mut self) {
+        unsafe { PdhRemoveCounter(self.0) };
     }
+}
+
+#[derive(Clone, Copy)]
+enum Metric {
+    Engine(usize),
+    Dedicated,
+    Shared,
+}
+
+struct GpuCounter {
+    handle: Counter,
+    pid: u32,
+    metric: Metric,
+}
+
+struct GpuEngine {
+    pid: u32,
+    kind: String,
+    value: f64,
+}
+
+#[derive(Default)]
+struct Gpu {
+    engine: f32,
+    dedicated: u64,
+    shared: u64,
+}
+
+fn localized_path(query: PDH_HQUERY, path: PCWSTR) -> Vec<u16> {
     unsafe {
-        let (mut bytes, mut count) = (0u32, 0u32);
-        if PdhGetFormattedCounterArrayW(counter, fmt, &mut bytes, &mut count, None) != PDH_MORE_DATA
-        {
+        let mut counter = PDH_HCOUNTER::default();
+        if PdhAddEnglishCounterW(query, path, 0, &mut counter) != 0 {
             return Vec::new();
         }
-        let mut buf = vec![
-            PDH_FMT_COUNTERVALUE_ITEM_W::default();
-            bytes as usize / size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>() + 1
-        ];
-        if PdhGetFormattedCounterArrayW(
-            counter,
-            fmt,
-            &mut bytes,
-            &mut count,
-            Some(buf.as_mut_ptr()),
-        ) != 0
-        {
+        let counter = Counter(counter);
+        let mut bytes = 0;
+        if PdhGetCounterInfoW(counter.0, false, &mut bytes, None) != PDH_MORE_DATA {
             return Vec::new();
         }
-        buf[..count as usize]
+        let mut buffer = vec![0u64; (bytes as usize).div_ceil(8)];
+        let info = buffer.as_mut_ptr().cast::<PDH_COUNTER_INFO_W>();
+        if PdhGetCounterInfoW(counter.0, false, &mut bytes, Some(info)) != 0 {
+            return Vec::new();
+        }
+        (*info)
+            .szFullPath
+            .as_wide()
             .iter()
-            .filter(|i| i.FmtValue.CStatus <= 1)
-            .filter_map(|i| Some((i.szName.to_string().ok()?, i.FmtValue.Anonymous)))
+            .copied()
+            .chain(Some(0))
             .collect()
     }
+}
+
+fn expanded_paths<'a>(path: &[u16], buffer: &'a mut Vec<u16>) -> &'a [u16] {
+    for _ in 0..3 {
+        let mut chars = 0;
+        unsafe {
+            let path = PCWSTR(path.as_ptr());
+            if PdhExpandWildCardPathW(PCWSTR::null(), path, None, &mut chars, PDH_REFRESHCOUNTERS)
+                != PDH_MORE_DATA
+            {
+                return &[];
+            }
+            buffer.resize(chars as usize, 0);
+            match PdhExpandWildCardPathW(
+                PCWSTR::null(),
+                path,
+                Some(PWSTR(buffer.as_mut_ptr())),
+                &mut chars,
+                0,
+            ) {
+                0 => return &buffer[..chars as usize],
+                PDH_MORE_DATA => continue,
+                _ => return &[],
+            }
+        }
+    }
+    &[]
 }
 
 pub fn kind_of(cmdline: &str) -> &'static str {
@@ -187,77 +247,155 @@ impl Sampler {
             prev: HashMap::new(),
             cores: unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1) as f64,
             query: PDH_HQUERY::default(),
-            engine: PDH_HCOUNTER::default(),
-            dedicated: PDH_HCOUNTER::default(),
-            shared: PDH_HCOUNTER::default(),
+            paths: Default::default(),
+            path_buffer: Vec::new(),
+            pids: Vec::new(),
+            next_pids: Vec::new(),
+            counters: Vec::new(),
+            engines: Vec::new(),
+            gpu: HashMap::new(),
         };
         unsafe {
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut s.query) == 0 {
-                PdhAddEnglishCounterW(
-                    s.query,
-                    w!("\\GPU Engine(*)\\Utilization Percentage"),
-                    0,
-                    &mut s.engine,
-                );
-                PdhAddEnglishCounterW(
-                    s.query,
-                    w!("\\GPU Process Memory(*)\\Dedicated Usage"),
-                    0,
-                    &mut s.dedicated,
-                );
-                PdhAddEnglishCounterW(
-                    s.query,
-                    w!("\\GPU Process Memory(*)\\Shared Usage"),
-                    0,
-                    &mut s.shared,
-                );
-                PdhCollectQueryData(s.query);
+                s.paths = [
+                    localized_path(s.query, w!("\\GPU Engine(*)\\Utilization Percentage")),
+                    localized_path(s.query, w!("\\GPU Process Memory(*)\\Dedicated Usage")),
+                    localized_path(s.query, w!("\\GPU Process Memory(*)\\Shared Usage")),
+                ];
             }
         }
         s
     }
 
-    fn gpu(&self) -> (HashMap<u32, f32>, HashMap<u32, u64>, HashMap<u32, u64>) {
-        if self.query.is_invalid() || unsafe { PdhCollectQueryData(self.query) } != 0 {
-            return Default::default();
+    fn refresh_gpu(&mut self, pids: &[u32]) {
+        self.next_pids.clear();
+        self.next_pids.extend_from_slice(pids);
+        self.next_pids.sort_unstable();
+        self.next_pids.dedup();
+        if self.next_pids == self.pids {
+            return;
         }
-        let mut per_engine: HashMap<(u32, &str), f64> = HashMap::new();
-        let engines = counter_items(self.engine, PDH_FMT_DOUBLE);
-        for (name, v) in &engines {
-            if let Some(pid) = pid_of(name) {
-                let ty = name.rsplit_once("engtype_").map_or("", |(_, t)| t);
-                *per_engine.entry((pid, ty)).or_default() += unsafe { v.doubleValue };
+        std::mem::swap(&mut self.pids, &mut self.next_pids);
+        self.prev
+            .retain(|pid, _| self.pids.binary_search(pid).is_ok());
+        self.counters.clear();
+        self.engines.clear();
+        self.gpu.clear();
+        self.gpu
+            .extend(self.pids.iter().map(|&pid| (pid, Gpu::default())));
+        if self.query.is_invalid() || self.pids.is_empty() {
+            return;
+        }
+        for (metric, path) in self.paths.iter().enumerate() {
+            if path.is_empty() {
+                continue;
+            }
+            let paths = expanded_paths(path, &mut self.path_buffer);
+            let mut offset = 0;
+            while offset < paths.len() && paths[offset] != 0 {
+                let length = paths[offset..].iter().position(|&c| c == 0).unwrap();
+                let path = &paths[offset..offset + length];
+                let name = String::from_utf16_lossy(path);
+                if let Some((_, instance)) = name.split_once('(') {
+                    if let Some(pid) = pid_of(instance).filter(|pid| self.gpu.contains_key(pid)) {
+                        let mut handle = PDH_HCOUNTER::default();
+                        if unsafe {
+                            PdhAddCounterW(self.query, PCWSTR(path.as_ptr()), 0, &mut handle)
+                        } == 0
+                        {
+                            let metric = match metric {
+                                0 => {
+                                    let kind = instance
+                                        .rsplit_once("engtype_")
+                                        .map_or("", |(_, kind)| kind.split(')').next().unwrap());
+                                    let index = self
+                                        .engines
+                                        .iter()
+                                        .position(|e| e.pid == pid && e.kind == kind)
+                                        .unwrap_or_else(|| {
+                                            self.engines.push(GpuEngine {
+                                                pid,
+                                                kind: kind.to_owned(),
+                                                value: 0.0,
+                                            });
+                                            self.engines.len() - 1
+                                        });
+                                    Metric::Engine(index)
+                                }
+                                1 => Metric::Dedicated,
+                                _ => Metric::Shared,
+                            };
+                            self.counters.push(GpuCounter {
+                                handle: Counter(handle),
+                                pid,
+                                metric,
+                            });
+                        }
+                    }
+                }
+                offset += length + 1;
             }
         }
-        let mut engine = HashMap::new();
-        for ((pid, _), pct) in per_engine {
-            let e: &mut f32 = engine.entry(pid).or_default();
-            *e = e.max(pct.min(100.0) as f32);
+        if !self.counters.is_empty() {
+            unsafe { PdhCollectQueryData(self.query) };
         }
-        let bytes = |counter| {
-            let mut m: HashMap<u32, u64> = HashMap::new();
-            for (name, v) in counter_items(counter, PDH_FMT_LARGE) {
-                if let Some(pid) = pid_of(&name) {
-                    *m.entry(pid).or_default() += unsafe { v.largeValue }.max(0) as u64;
+    }
+
+    fn gpu(&mut self) {
+        for gpu in self.gpu.values_mut() {
+            *gpu = Gpu::default();
+        }
+        for engine in &mut self.engines {
+            engine.value = 0.0;
+        }
+        if self.counters.is_empty() || unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return;
+        }
+        for counter in &self.counters {
+            let mut value = PDH_FMT_COUNTERVALUE::default();
+            let format = match counter.metric {
+                Metric::Engine(_) => PDH_FMT_DOUBLE,
+                _ => PDH_FMT_LARGE,
+            };
+            if unsafe { PdhGetFormattedCounterValue(counter.handle.0, format, None, &mut value) }
+                != 0
+                || value.CStatus > 1
+            {
+                continue;
+            }
+            match counter.metric {
+                Metric::Engine(index) => {
+                    self.engines[index].value += unsafe { value.Anonymous.doubleValue }
+                }
+                Metric::Dedicated => {
+                    self.gpu.get_mut(&counter.pid).unwrap().dedicated +=
+                        unsafe { value.Anonymous.largeValue }.max(0) as u64
+                }
+                Metric::Shared => {
+                    self.gpu.get_mut(&counter.pid).unwrap().shared +=
+                        unsafe { value.Anonymous.largeValue }.max(0) as u64
                 }
             }
-            m
-        };
-        (engine, bytes(self.dedicated), bytes(self.shared))
+        }
+        for engine in &self.engines {
+            let gpu = self.gpu.get_mut(&engine.pid).unwrap();
+            gpu.engine = gpu.engine.max(engine.value.min(100.0) as f32);
+        }
     }
 
     pub fn sample(&mut self, pids: &[u32]) -> Vec<ProcSample> {
-        let (engine, dedicated, shared) = self.gpu();
+        self.refresh_gpu(pids);
+        self.gpu();
         let now = ticks(unsafe { GetSystemTimeAsFileTime() });
         let at = Instant::now();
-        let mut prev = HashMap::new();
         let mut out = Vec::with_capacity(pids.len());
         for &pid in pids {
+            let gpu = &self.gpu[&pid];
             let mut s = ProcSample {
                 pid,
-                gpu_engine_pct: engine.get(&pid).copied().unwrap_or(0.0),
-                gpu_dedicated: dedicated.get(&pid).copied().unwrap_or(0),
-                gpu_shared: shared.get(&pid).copied().unwrap_or(0),
+                gpu_engine_pct: gpu.engine,
+                gpu_dedicated: gpu.dedicated,
+                gpu_shared: gpu.shared,
                 ..Default::default()
             };
             if let Some(h) = open(pid) {
@@ -299,7 +437,7 @@ impl Sampler {
                             }
                         }
                     }
-                    prev.insert(
+                    self.prev.insert(
                         pid,
                         Prev {
                             created,
@@ -308,11 +446,14 @@ impl Sampler {
                             at,
                         },
                     );
+                } else {
+                    self.prev.remove(&pid);
                 }
+            } else {
+                self.prev.remove(&pid);
             }
             out.push(s);
         }
-        self.prev = prev;
         out
     }
 
@@ -388,6 +529,7 @@ impl Default for Sampler {
 
 impl Drop for Sampler {
     fn drop(&mut self) {
+        self.counters.clear();
         if !self.query.is_invalid() {
             unsafe {
                 PdhCloseQuery(self.query);
@@ -432,6 +574,74 @@ mod tests {
         );
         assert_eq!(pid_of("pid_88_luid_0x00000000_0x0000D1B6_phys_0"), Some(88));
         assert_eq!(pid_of("_Total"), None);
+    }
+
+    #[test]
+    fn live_gpu_counters_are_reused_until_the_pid_set_changes() {
+        let mut sampler = Sampler::new();
+        let mut buffer = Vec::new();
+        let mut pids = vec![std::process::id()];
+        for path in &sampler.paths {
+            if path.is_empty() {
+                continue;
+            }
+            for path in expanded_paths(path, &mut buffer).split(|&c| c == 0) {
+                let path = String::from_utf16_lossy(path);
+                if let Some(pid) = path.split_once('(').and_then(|(_, name)| pid_of(name)) {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        let query = sampler.query;
+        let rows = sampler.sample(&pids);
+        assert_eq!(rows.len(), pids.len());
+        let handles: Vec<_> = sampler.counters.iter().map(|c| c.handle.0).collect();
+        let engines = sampler
+            .counters
+            .iter()
+            .filter(|c| matches!(c.metric, Metric::Engine(_)))
+            .count();
+        let dedicated = sampler
+            .counters
+            .iter()
+            .filter(|c| matches!(c.metric, Metric::Dedicated))
+            .count();
+        let shared = sampler
+            .counters
+            .iter()
+            .filter(|c| matches!(c.metric, Metric::Shared))
+            .count();
+        let memory: u64 = rows
+            .iter()
+            .map(|row| row.gpu_dedicated + row.gpu_shared)
+            .sum();
+        eprintln!("live GPU: {engines} engine, {dedicated} dedicated, {shared} shared counters; {memory} bytes");
+        if dedicated + shared > 0 {
+            assert!(memory > 0);
+        }
+        pids.reverse();
+        pids.push(pids[0]);
+        for _ in 0..3 {
+            sampler.sample(&pids);
+            assert_eq!(sampler.query, query);
+            assert_eq!(
+                sampler
+                    .counters
+                    .iter()
+                    .map(|c| c.handle.0)
+                    .collect::<Vec<_>>(),
+                handles
+            );
+        }
+        sampler.sample(&[std::process::id()]);
+        assert!(sampler.counters.iter().all(|c| c.pid == std::process::id()));
+        sampler.sample(&[]);
+        assert!(sampler.counters.is_empty());
+        assert!(sampler.engines.is_empty());
+        assert!(sampler.prev.is_empty());
+        assert_eq!(sampler.query, query);
     }
 
     #[test]

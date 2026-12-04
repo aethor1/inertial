@@ -258,11 +258,16 @@ pub fn execute(cli: &Cli, config: &Config) -> Result<String, String> {
     let request = cli.request(token.trim().to_owned())?;
     let response = exchange(&config.pipe, &request)?;
     if !response.ok {
-        return Err(response
+        let error = response
             .error
-            .unwrap_or_else(|| "Agent request failed".into()));
+            .unwrap_or_else(|| "Agent request failed".into());
+        return Err(if error.trim().eq_ignore_ascii_case("unauthorized") {
+            "Agent authentication failed: token rejected".into()
+        } else {
+            error
+        });
     }
-    let result = response.result.unwrap_or(Value::Null);
+    let mut result = response.result.unwrap_or(Value::Null);
     if let Command::Shot { output } = &cli.command {
         let data = result
             .get("data")
@@ -302,6 +307,7 @@ pub fn execute(cli: &Cli, config: &Config) -> Result<String, String> {
         };
     }
     if cli.json {
+        result.sort_all_objects();
         return Ok(result.to_string());
     }
     render(&request.cmd, &result)
