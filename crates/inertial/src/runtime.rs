@@ -2630,7 +2630,10 @@ impl Core {
                 } else {
                     remaining.clamp(1, 14000)
                 },
-                retry: if matches!(request.cmd.as_str(), "see" | "eval" | "click" | "type" | "scroll" | "waitFor") {
+                retry: if matches!(
+                    request.cmd.as_str(),
+                    "see" | "eval" | "click" | "type" | "scroll" | "waitFor"
+                ) {
                     Some((retry, deadline, generation))
                 } else {
                     None
