@@ -71,7 +71,7 @@ impl Credentials {
         if let Some(parent) = config.token_file.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        fs::write(&config.token_file, &token).map_err(|error| error.to_string())?;
+        write_private(&config.token_file, token.as_bytes()).map_err(|error| error.to_string())?;
         Ok(Self { config, token })
     }
 }
@@ -96,12 +96,9 @@ impl Drop for Pipe {
     }
 }
 
-pub fn start(
-    credentials: &Credentials,
-    dispatch: impl Fn(Request, Sender<Response>) + Send + Sync + 'static,
-) -> Result<AgentServer, String> {
-    let sid = inertial_cli::current_user_sid().map_err(|error| error.to_string())?;
-    let security: Vec<u16> = format!("D:P(A;;GA;;;{sid})")
+fn owner_only_descriptor(rights: &str) -> io::Result<*mut std::ffi::c_void> {
+    let sid = inertial_cli::current_user_sid()?;
+    let security: Vec<u16> = format!("D:P(A;;{rights};;;{sid})")
         .encode_utf16()
         .chain(Some(0))
         .collect();
@@ -115,8 +112,65 @@ pub fn start(
         )
     } == 0
     {
-        return Err(io::Error::last_os_error().to_string());
+        return Err(io::Error::last_os_error());
     }
+    Ok(descriptor)
+}
+
+fn write_private(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "token path is not a regular file",
+                ));
+            }
+            fs::remove_file(path)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let descriptor = owner_only_descriptor("FA")?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    let error = io::Error::last_os_error();
+    unsafe {
+        LocalFree(descriptor);
+    }
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(error);
+    }
+    let mut file = unsafe { fs::File::from_raw_handle(handle) };
+    file.write_all(data)
+}
+
+pub fn start(
+    credentials: &Credentials,
+    dispatch: impl Fn(Request, Sender<Response>) + Send + Sync + 'static,
+) -> Result<AgentServer, String> {
+    let descriptor = owner_only_descriptor("GA").map_err(|error| error.to_string())?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor,
@@ -424,6 +478,29 @@ mod tests {
         assert!(line.contains("ok"), "{line}");
         assert!(started.elapsed() < Duration::from_secs(9));
         drop(server);
+        cleanup(&credentials);
+    }
+
+    #[test]
+    fn token_file_is_owner_only_and_refuses_links() {
+        let credentials = credentials();
+        let path = credentials.config.token_file.clone();
+        let out = std::process::Command::new("icacls")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let acl = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        assert!(
+            !acl.contains("users:")
+                && !acl.contains("everyone:")
+                && !acl.contains("authenticated users:"),
+            "{acl}"
+        );
+        let link = path.with_file_name("link.token");
+        if std::os::windows::fs::symlink_file(&path, &link).is_ok() {
+            assert!(write_private(&link, b"x").is_err());
+            fs::remove_file(&link).unwrap();
+        }
         cleanup(&credentials);
     }
 
