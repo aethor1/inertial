@@ -9,14 +9,6 @@ const noopBridge = {
 
 export const inertial = window.inertial || noopBridge;
 
-const colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
-let currentTheme = null;
-
-function resolveMode(mode) {
-  if (mode === "light" || mode === "dark") return mode;
-  return colorSchemeQuery.matches ? "dark" : "light";
-}
-
 function extractTheme(input) {
   if (!input || typeof input !== "object") return null;
   if (Array.isArray(input.workspaces)) {
@@ -24,7 +16,7 @@ function extractTheme(input) {
     return ws && ws.theme ? ws.theme : null;
   }
   if (input.theme && typeof input.theme === "object") return input.theme;
-  if ("accent" in input || "gradient" in input || "mode" in input || "grain" in input) {
+  if ("accent" in input || "gradient" in input || "nebula" in input || "wsA" in input) {
     return input;
   }
   return null;
@@ -33,27 +25,19 @@ function extractTheme(input) {
 export function applyTheme(state) {
   const theme = extractTheme(state);
   if (!theme) return;
-  currentTheme = theme;
-  const { accent, gradient, grain, mode } = theme;
   const root = document.documentElement;
-  root.dataset.theme = resolveMode(mode);
-  root.style.setProperty("--accent", accent || "#6d8cff");
-  const stops = Array.isArray(gradient) && gradient.length ? gradient : ["#171b2e", "#222844"];
-  const gradCss = stops.length === 1
-    ? `linear-gradient(145deg, ${stops[0]}, ${stops[0]})`
-    : `linear-gradient(145deg, ${stops.join(", ")})`;
-  root.style.setProperty("--ws-gradient", gradCss);
-  root.style.setProperty(
-    "--grain",
-    String(typeof grain === "number" ? Math.max(0, Math.min(1, grain)) : 0.2)
-  );
-}
-
-colorSchemeQuery.addEventListener("change", () => {
-  if (currentTheme && (!currentTheme.mode || currentTheme.mode === "auto")) {
-    applyTheme(currentTheme);
+  root.dataset.theme = "dark";
+  if (typeof theme.accent === "string" && theme.accent.trim()) {
+    root.style.setProperty("--accent", theme.accent.trim());
   }
-});
+  const nebula = Array.isArray(theme.nebula) ? theme.nebula : null;
+  const wsA = (nebula && nebula[0]) || theme.wsA;
+  const wsB = (nebula && nebula[1]) || theme.wsB;
+  const wsC = (nebula && nebula[2]) || theme.wsC;
+  if (typeof wsA === "string" && wsA.trim()) root.style.setProperty("--ws-a", wsA.trim());
+  if (typeof wsB === "string" && wsB.trim()) root.style.setProperty("--ws-b", wsB.trim());
+  if (typeof wsC === "string" && wsC.trim()) root.style.setProperty("--ws-c", wsC.trim());
+}
 
 if (inertial && typeof inertial.on === "function") {
   inertial.on("power", (power) => {
