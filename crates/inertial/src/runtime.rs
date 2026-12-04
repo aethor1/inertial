@@ -209,6 +209,19 @@ impl BrowserSideHandler for Bridge {
                 return;
             }
             if alt {
+                let visible = content.as_deref().is_some_and(|id| {
+                    core.model.state.active_tab.as_deref() == Some(id)
+                        || core
+                            .model
+                            .state
+                            .split
+                            .as_ref()
+                            .is_some_and(|split| split.tab_ids.iter().any(|t| t == id))
+                });
+                if !visible {
+                    callback.lock().unwrap().failure(403, "background tab");
+                    return;
+                }
                 let target = value["url"].as_str().unwrap_or("");
                 if !page_request_url_allowed(target) {
                     callback.lock().unwrap().failure(403, "disallowed url");
@@ -245,13 +258,14 @@ impl BrowserSideHandler for Bridge {
 }
 
 fn page_request_url_allowed(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || scheme::is_inertial_url(trimmed) {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
-    !trimmed
-        .get(..11)
-        .is_some_and(|head| head.eq_ignore_ascii_case("javascript:"))
+    let head = |prefix: &str| {
+        url.get(..prefix.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+    };
+    head("http://") || head("https://") || url.eq_ignore_ascii_case("about:blank")
 }
 
 fn bridge_allowed(cmd: &str, ui: bool, trusted: bool, main: bool, content: bool) -> bool {
@@ -4107,6 +4121,28 @@ mod tests {
         assert_eq!(core.lifecycle.live_browser_id(&tab), Some(8));
         assert_eq!(core.model.tab(&tab).unwrap().scroll, [0.0; 2]);
         assert!(core.scroll_captures.is_empty());
+    }
+    #[test]
+    fn page_urls_reject_privileged_schemes_and_controls() {
+        for url in [
+            "file://host/share",
+            "file:///C:/secret",
+            "chrome://inducebrowsercrashforrealz",
+            "chrome-extension://id/",
+            "data:text/html,hi",
+            "view-source:https://example.com",
+            "devtools://devtools",
+            "i\tnertial://agents",
+            "\u{1}inertial://extensions",
+            "java\r\nscript:alert(1)",
+            "https://example.com/\t",
+            "\nhttps://example.com",
+            " https://example.com",
+        ] {
+            assert!(!page_request_url_allowed(url), "{url:?}");
+        }
+        assert!(page_request_url_allowed("HTTPS://example.com/path"));
+        assert!(page_request_url_allowed("about:blank"));
     }
     #[test]
     fn bridge_restricts_internal_commands_to_their_browser_and_frame() {

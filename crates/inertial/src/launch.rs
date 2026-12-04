@@ -75,6 +75,8 @@ pub fn normalize_arg(arg: &OsStr) -> Option<String> {
     path_to_file_url(&absolute)
 }
 
+const MAX_URLS_PER_MESSAGE: usize = 16;
+
 pub fn normalize_url(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -422,6 +424,7 @@ fn serve(
     let urls: Vec<String> = raw_urls
         .into_iter()
         .filter_map(|u| normalize_url(&u))
+        .take(MAX_URLS_PER_MESSAGE)
         .collect();
     let (tx, rx) = mpsc::channel();
     {

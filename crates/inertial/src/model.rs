@@ -158,9 +158,14 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 fn is_javascript_url(url: &str) -> bool {
-    url.trim_start()
+    let cleaned: String = url
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    cleaned
         .get(..11)
-        .is_some_and(|s| s.eq_ignore_ascii_case("javascript:"))
+        .is_some_and(|head| head.eq_ignore_ascii_case("javascript:"))
 }
 
 fn nav_url<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {

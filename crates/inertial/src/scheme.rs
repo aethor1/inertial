@@ -39,12 +39,6 @@ pub fn is_trusted_url(url: &str) -> bool {
     )
 }
 
-pub fn is_inertial_url(url: &str) -> bool {
-    url.trim_start()
-        .get(..9)
-        .is_some_and(|head| head.eq_ignore_ascii_case("inertial:"))
-}
-
 pub fn is_shell_url(url: &str) -> bool {
     let trimmed = url.trim_start();
     let Some(tail) = trimmed
@@ -306,11 +300,6 @@ mod tests {
 
     #[test]
     fn identifies_inertial_and_shell_urls() {
-        assert!(super::is_inertial_url("inertial://ui/index.html"));
-        assert!(super::is_inertial_url("  INERTIAL://taskmanager"));
-        assert!(super::is_inertial_url("inertial:ui"));
-        assert!(!super::is_inertial_url("https://inertial.example"));
-
         assert!(super::is_shell_url("inertial://ui"));
         assert!(super::is_shell_url("inertial://ui/"));
         assert!(super::is_shell_url("inertial://ui/index.html"));
