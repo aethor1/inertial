@@ -1,4 +1,4 @@
-import { applyTheme, createFaviconEl, inertial, safeImageSrc } from "./common.js";
+import { applyTheme, inertial, safeImageSrc } from "./common.js";
 
 const params = new URLSearchParams(window.location.search);
 const urlParam = params.get("url") || "";
@@ -26,7 +26,24 @@ if (titleParam) {
 }
 titleEl.textContent = titleParam || urlParam || "Sleeping Tab";
 
-faviconSlot.appendChild(createFaviconEl(faviconParam, titleParam, urlParam, "lg"));
+const safeFavicon = safeImageSrc(faviconParam);
+if (safeFavicon) {
+  const img = document.createElement("img");
+  img.alt = "";
+  img.decoding = "async";
+  img.referrerPolicy = "no-referrer";
+  img.className = "sleeping-favicon";
+  img.addEventListener(
+    "load",
+    () => {
+      faviconSlot.textContent = "";
+      faviconSlot.classList.add("has-favicon");
+      faviconSlot.appendChild(img);
+    },
+    { once: true }
+  );
+  img.src = safeFavicon;
+}
 
 if (urlParam) {
   urlEl.textContent = urlParam;
