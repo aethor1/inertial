@@ -203,28 +203,98 @@ function applyMods(mods) {
   syncPanelsMods(modsList);
 }
 
+function clipRectLeft(r, minX) {
+  if (!r || r.width <= 0 || r.height <= 0) return null;
+  if (r.x >= minX) return r;
+  const shift = minX - r.x;
+  const width = r.width - shift;
+  if (width <= 0) return null;
+  return { x: minX, y: r.y, width, height: r.height };
+}
+
+function flushLayout(force = false) {
+  if (layoutRaf) {
+    cancelAnimationFrame(layoutRaf);
+    layoutRaf = 0;
+  }
+  const rect = el.content.getBoundingClientRect();
+  const compact = Boolean(state?.compact);
+  const peeking = compact && document.body.classList.contains("sidebar-peek");
+  const minX = peeking ? Math.round(sidebarWidth + 16) : -Infinity;
+  let contentRect = {
+    x: Math.round(rect.x),
+    y: Math.round(rect.y),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height)
+  };
+  if (peeking) {
+    const clipped = clipRectLeft(contentRect, minX);
+    if (clipped) contentRect = clipped;
+  }
+  const overlayRoot = document.getElementById("overlay-root");
+  const menuRoot = document.getElementById("menu-root");
+  const overlayOpen = Boolean(
+    (overlayRoot && !overlayRoot.hidden) ||
+    (menuRoot && !menuRoot.hidden)
+  );
+  const splitRects = {};
+  if (!el.splitLayer.hidden) {
+    for (const pane of el.splitLayer.querySelectorAll(".split-pane[data-tab-id]")) {
+      const body = pane.querySelector(".split-pane-body");
+      if (!body) continue;
+      const b = body.getBoundingClientRect();
+      const raw = {
+        x: Math.round(b.x),
+        y: Math.round(b.y),
+        width: Math.round(b.width),
+        height: Math.round(b.height)
+      };
+      const finalRect = peeking ? clipRectLeft(raw, minX) : (raw.width > 0 && raw.height > 0 ? raw : null);
+      if (finalRect) {
+        splitRects[pane.dataset.tabId] = finalRect;
+      }
+    }
+  }
+  let glanceRect = null;
+  if (!el.glanceLayer.hidden) {
+    const body = el.glanceLayer.querySelector(".glance-body");
+    if (body) {
+      const b = body.getBoundingClientRect();
+      const raw = {
+        x: Math.round(b.x),
+        y: Math.round(b.y),
+        width: Math.round(b.width),
+        height: Math.round(b.height)
+      };
+      if (raw.width > 0 && raw.height > 0) {
+        glanceRect = peeking ? clipRectLeft(raw, minX) : raw;
+      }
+    }
+  }
+  const key = JSON.stringify([
+    Math.round(sidebarWidth),
+    compact,
+    overlayOpen,
+    contentRect,
+    splitRects,
+    glanceRect
+  ]);
+  if (!force && key === lastLayoutKey) return;
+  lastLayoutKey = key;
+  send({
+    cmd: "ui.layout",
+    sidebarWidth: Math.round(sidebarWidth),
+    compact,
+    overlayOpen,
+    contentRect,
+    splitRects,
+    glanceRect
+  });
+}
+
 function reportLayout(force = false) {
   if (layoutRaf) cancelAnimationFrame(layoutRaf);
-  layoutRaf = requestAnimationFrame(() => {
-    layoutRaf = 0;
-    const rect = el.content.getBoundingClientRect();
-    const compact = Boolean(state?.compact);
-    const contentRect = {
-      x: Math.round(rect.x),
-      y: Math.round(rect.y),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height)
-    };
-    const key = `${sidebarWidth}|${compact}|${contentRect.x},${contentRect.y},${contentRect.width},${contentRect.height}`;
-    if (!force && key === lastLayoutKey) return;
-    lastLayoutKey = key;
-    send({
-      cmd: "ui.layout",
-      sidebarWidth: Math.round(sidebarWidth),
-      compact,
-      contentRect
-    });
-  });
+  layoutRaf = requestAnimationFrame(() => flushLayout(force));
 }
 
 function openSplitWithLayout(layout) {
@@ -1155,6 +1225,7 @@ function renderToolbar() {
 
 function startSplitDrag(ev, layout, index, ratios, containerEl) {
   ev.preventDefault();
+  ev.currentTarget?.setPointerCapture?.(ev.pointerId);
   const rect = containerEl.getBoundingClientRect();
   const startPos = layout === "row" ? ev.clientX : ev.clientY;
   const totalSize = layout === "row" ? rect.width : rect.height;
@@ -1191,6 +1262,7 @@ function startSplitDrag(ev, layout, index, ratios, containerEl) {
 
 function startGridDrag(ev, axis, colRatio, rowRatio, count, containerEl) {
   ev.preventDefault();
+  ev.currentTarget?.setPointerCapture?.(ev.pointerId);
   const rect = containerEl.getBoundingClientRect();
   const minRatio = 0.18;
 
@@ -1268,6 +1340,7 @@ function renderSplit(splitKey) {
     const tab = tabById.get(tabId);
     const pane = document.createElement("div");
     pane.className = "split-pane";
+    pane.dataset.tabId = tabId;
     if (state.activeTab === tabId) pane.classList.add("active");
 
     const bar = document.createElement("div");
@@ -1318,8 +1391,8 @@ function renderSplit(splitKey) {
     }
     colRatio = Math.min(Math.max(0.18, colRatio), 0.82);
     rowRatio = Math.min(Math.max(0.18, rowRatio), 0.82);
-    el.splitLayer.style.gridTemplateColumns = `${colRatio * 100}% ${(1 - colRatio) * 100}%`;
-    el.splitLayer.style.gridTemplateRows = n > 2 ? `${rowRatio * 100}% ${(1 - rowRatio) * 100}%` : "100%";
+    el.splitLayer.style.gridTemplateColumns = `${colRatio}fr ${1 - colRatio}fr`;
+    el.splitLayer.style.gridTemplateRows = n > 2 ? `${rowRatio}fr ${1 - rowRatio}fr` : "1fr";
 
     ids.forEach((tabId, i) => {
       const pane = makePane(tabId);
@@ -1331,9 +1404,9 @@ function renderSplit(splitKey) {
 
     const vDiv = document.createElement("div");
     vDiv.className = "split-grid-divider vertical";
-    vDiv.style.left = `${colRatio * 100}%`;
+    vDiv.style.left = `calc(${colRatio * 100}% + ${0.5 - colRatio} * var(--divider-size))`;
     if (n === 3) {
-      vDiv.style.bottom = `${(1 - rowRatio) * 100}%`;
+      vDiv.style.bottom = `calc(${(1 - rowRatio) * 100}% + ${rowRatio - 0.5} * var(--divider-size))`;
     }
     vDiv.setAttribute("role", "separator");
     vDiv.setAttribute("aria-orientation", "vertical");
@@ -1343,7 +1416,7 @@ function renderSplit(splitKey) {
     if (n > 2) {
       const hDiv = document.createElement("div");
       hDiv.className = "split-grid-divider horizontal";
-      hDiv.style.top = `${rowRatio * 100}%`;
+      hDiv.style.top = `calc(${rowRatio * 100}% + ${0.5 - rowRatio} * var(--divider-size))`;
       hDiv.setAttribute("role", "separator");
       hDiv.setAttribute("aria-orientation", "horizontal");
       hDiv.addEventListener("pointerdown", (ev) => startGridDrag(ev, "row", colRatio, rowRatio, n, el.splitLayer));
@@ -1834,7 +1907,8 @@ function wireSidebarDelegation() {
       row.classList.remove("drop-before", "drop-after");
       const targetTab = tabById.get(row.dataset.tabId);
       if (!fromId || !targetTab || fromId === targetTab.id) return;
-      const targetIdx = wsTabs.findIndex((t) => t.id === targetTab.id);
+      const remaining = wsTabs.filter((t) => t.id !== fromId);
+      const targetIdx = remaining.findIndex((t) => t.id === targetTab.id);
       if (targetIdx < 0) return;
       const nextIdx = before ? targetIdx : targetIdx + 1;
       send({
@@ -1851,7 +1925,8 @@ function wireSidebarDelegation() {
       ev.preventDefault();
       folderRow.classList.remove("drag-over");
       if (!fromId) return;
-      send({ cmd: "tab.move", id: fromId, index: wsTabs.length, folder: folderRow.dataset.folderId });
+      const remaining = wsTabs.filter((t) => t.id !== fromId);
+      send({ cmd: "tab.move", id: fromId, index: remaining.length, folder: folderRow.dataset.folderId });
       return;
     }
 
@@ -1860,7 +1935,8 @@ function wireSidebarDelegation() {
       ev.preventDefault();
       dropzone.classList.remove("drag-over");
       if (!fromId) return;
-      send({ cmd: "tab.move", id: fromId, index: wsTabs.length, folder: null });
+      const remaining = wsTabs.filter((t) => t.id !== fromId);
+      send({ cmd: "tab.move", id: fromId, index: remaining.length, folder: null });
     }
   });
 
@@ -2066,6 +2142,7 @@ function wireEvents() {
         el.sidebar.style.willChange = "transform, opacity";
       }
       document.body.classList.add("sidebar-peek");
+      flushLayout(false);
     }
   };
 
@@ -2083,6 +2160,7 @@ function wireEvents() {
           el.sidebar.style.willChange = "transform, opacity";
         }
         document.body.classList.remove("sidebar-peek");
+        flushLayout(false);
       }
       peekHideTimer = 0;
     }, 180);
@@ -2095,6 +2173,7 @@ function wireEvents() {
   el.sidebarResizer.addEventListener("pointerdown", (ev) => {
     if (state?.compact) return;
     ev.preventDefault();
+    ev.currentTarget?.setPointerCapture?.(ev.pointerId);
     const startX = ev.clientX;
     const startW = sidebarWidth;
     const onMove = (moveEv) => {
@@ -2110,6 +2189,12 @@ function wireEvents() {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   });
+
+  const overlayObserver = new MutationObserver(() => flushLayout(false));
+  const overlayRootEl = document.getElementById("overlay-root");
+  const menuRootEl = document.getElementById("menu-root");
+  if (overlayRootEl) overlayObserver.observe(overlayRootEl, { attributes: true, attributeFilter: ["hidden"] });
+  if (menuRootEl) overlayObserver.observe(menuRootEl, { attributes: true, attributeFilter: ["hidden"] });
 
   const resizeObserver = new ResizeObserver(() => reportLayout(false));
   resizeObserver.observe(el.content);
