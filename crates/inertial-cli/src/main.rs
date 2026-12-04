@@ -11,7 +11,7 @@ fn main() {
             }
         }
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{}", error.split_whitespace().collect::<Vec<_>>().join(" "));
             std::process::exit(1);
         }
     }

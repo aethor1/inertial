@@ -9,6 +9,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
@@ -16,6 +17,23 @@ use windows_sys::Win32::System::Pipes::{
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+const COMMANDS: &[&[&str]] = &[
+    &["see"],
+    &["tabs"],
+    &["open", "about:blank"],
+    &["click", "1"],
+    &["type", "1", "hello"],
+    &["key", "Enter"],
+    &["scroll", "-400"],
+    &["goto", "about:blank"],
+    &["eval", "document.title"],
+    &["wait-for", "#ready"],
+    &["shot"],
+    &["cdp", "Page.enable", "{}"],
+    &["close"],
+    &["close", "--all-agent"],
+];
 
 struct Fixture {
     config: Config,
@@ -90,6 +108,27 @@ impl Fixture {
         let server = self.server(protocol::Response::success(response));
         let output = execute(&cli, &self.config).unwrap();
         (output, server.join().unwrap())
+    }
+
+    fn binary(&self, args: &[&str]) -> std::process::Output {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_inertial"))
+            .args(args)
+            .env("INERTIAL_AGENT_PIPE", &self.config.pipe)
+            .env("INERTIAL_AGENT_TOKEN_FILE", &self.config.token_file)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(3) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("command failed to exit within three seconds: {args:?}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.wait_with_output().unwrap()
     }
 }
 
@@ -206,19 +245,17 @@ fn unauthorized_is_an_error_and_binary_exits_nonzero() {
     let fixture = Fixture::new();
     let cli = Cli::try_parse_from(["inertial", "tabs"]).unwrap();
     let server = fixture.server(protocol::Response::failure("unauthorized"));
-    assert_eq!(execute(&cli, &fixture.config), Err("unauthorized".into()));
+    assert_eq!(
+        execute(&cli, &fixture.config),
+        Err("Agent authentication failed: token rejected".into())
+    );
     assert_eq!(server.join().unwrap()["token"], "test-token");
     let server = fixture.server(protocol::Response::failure("unauthorized"));
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_inertial"))
-        .arg("tabs")
-        .env("INERTIAL_AGENT_PIPE", &fixture.config.pipe)
-        .env("INERTIAL_AGENT_TOKEN_FILE", &fixture.config.token_file)
-        .output()
-        .unwrap();
+    let output = fixture.binary(&["tabs"]);
     assert!(!output.status.success());
     assert_eq!(
         String::from_utf8(output.stderr).unwrap().trim(),
-        "unauthorized"
+        "Agent authentication failed: token rejected"
     );
     server.join().unwrap();
 }
@@ -239,5 +276,90 @@ fn conflicting_close_options_and_invalid_cdp_are_rejected() {
     assert_eq!(
         cli.request("token".into()).unwrap_err(),
         "CDP params must be a JSON object"
+    );
+}
+
+#[test]
+fn every_command_fails_fast_for_missing_pipe_or_rejected_token() {
+    for &args in COMMANDS {
+        for json in [false, true] {
+            let fixture = Fixture::new();
+            let mut args = args.to_vec();
+            if json {
+                args.push("--json");
+            }
+            for missing_token in [false, true] {
+                if missing_token {
+                    fs::remove_file(&fixture.config.token_file).unwrap();
+                }
+                let output = fixture.binary(&args);
+                assert_eq!(output.status.code(), Some(1), "{args:?}");
+                assert!(output.stdout.is_empty());
+                assert_eq!(
+                    String::from_utf8(output.stderr).unwrap(),
+                    format!("{NOT_RUNNING}\n")
+                );
+            }
+            fs::write(&fixture.config.token_file, "wrong-token\n").unwrap();
+            let server = fixture.server(protocol::Response::failure("unauthorized"));
+            let output = fixture.binary(&args);
+            assert_eq!(server.join().unwrap()["token"], "wrong-token");
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(output.stderr).unwrap(),
+                "Agent authentication failed: token rejected\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_command_has_exact_compact_json_output() {
+    let fixture = Fixture::new();
+    for &args in COMMANDS {
+        let mut args = args.to_vec();
+        args.push("--json");
+        let path = fixture.dir.join("json-shot.png");
+        let (response, expected) = if args[0] == "shot" {
+            args.extend(["-o", path.to_str().unwrap()]);
+            (
+                json!({"data":"iVBORw0KGgo="}),
+                json!({"path":path}).to_string(),
+            )
+        } else {
+            (
+                serde_json::from_str(r#"{"z":"line\nbreak","a":[{"z":2,"a":1}],"null":null}"#)
+                    .unwrap(),
+                r#"{"a":[{"a":1,"z":2}],"null":null,"z":"line\nbreak"}"#.to_owned(),
+            )
+        };
+        let server = fixture.server(protocol::Response::success(response));
+        let output = fixture.binary(&args);
+        server.join().unwrap();
+        assert!(output.status.success(), "{args:?}");
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{expected}\n"),
+            "{args:?}"
+        );
+        if args[0] == "shot" {
+            assert_eq!(fs::read(&path).unwrap(), b"\x89PNG\r\n\x1a\n");
+        }
+    }
+}
+
+#[test]
+fn server_errors_stay_on_one_line() {
+    let fixture = Fixture::new();
+    let server = fixture.server(protocol::Response::failure("first line\r\nsecond line"));
+    let output = fixture.binary(&["tabs"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "first line second line\n"
     );
 }
