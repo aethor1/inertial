@@ -2146,13 +2146,6 @@ impl Core {
             // shortcut: power changes poll every 30 seconds if window notifications are unavailable, remove fallback when notifications are guaranteed
             later(30000, |core| core.power_tick());
         }
-        self.credentials = match agent::Credentials::new() {
-            Ok(credentials) => Some(credentials),
-            Err(error) => {
-                eprintln!("agent credentials: {error}");
-                None
-            }
-        };
         if let Err(error) = self.reconcile_agent() {
             eprintln!("agent pipe: {error}");
         }
@@ -2175,6 +2168,9 @@ impl Core {
             if self.pipe.is_some() {
                 self.agent_generation += 1;
                 self.pipe.take();
+                if let Some(credentials) = self.credentials.take() {
+                    credentials.remove();
+                }
                 let drained: Vec<_> = self.pending.drain().map(|(_, p)| p).collect();
                 for pending in drained {
                     pending
@@ -2188,10 +2184,7 @@ impl Core {
         if self.ready && self.pipe.is_none() {
             self.agent_generation += 1;
             let generation = self.agent_generation;
-            let credentials = self
-                .credentials
-                .as_ref()
-                .ok_or("agent credentials unavailable")?;
+            let credentials = self.credentials.insert(agent::Credentials::new()?);
             self.pipe = Some(agent::start(credentials, move |request, reply| {
                 later(0, move |core| {
                     let cmd = request.cmd.clone();
@@ -2219,6 +2212,9 @@ impl Core {
         self.closing = true;
         self.agent_generation += 1;
         self.pipe.take();
+        if let Some(credentials) = self.credentials.take() {
+            credentials.remove();
+        }
         self.launch_pipe.take();
         self.mods_watcher.take();
         self.power_notifications.take();

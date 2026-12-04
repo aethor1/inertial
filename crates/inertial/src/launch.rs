@@ -1,6 +1,6 @@
 use std::{
     ffi::OsStr,
-    fs::{self, OpenOptions},
+    fs,
     io::{self, BufRead, BufReader, Write},
     os::windows::io::AsRawHandle,
     path::Path,
@@ -27,9 +27,8 @@ use windows_sys::Win32::{
     },
     System::{
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
-            WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-            PIPE_WAIT,
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
+            PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
         },
         IO::CancelSynchronousIo,
     },
@@ -250,11 +249,9 @@ pub fn forward(urls: &[String]) -> Result<(), String> {
 
 pub fn forward_to(pipe: &str, urls: &[String]) -> Result<(), String> {
     let mut file = open_pipe(pipe).map_err(|e| e.to_string())?;
+    let pid = inertial_cli::verify_pipe_server(&file).map_err(|e| e.to_string())?;
     unsafe {
-        let mut pid = 0u32;
-        if GetNamedPipeServerProcessId(file.as_raw_handle() as HANDLE, &mut pid) != 0 && pid != 0 {
-            AllowSetForegroundWindow(pid);
-        }
+        AllowSetForegroundWindow(pid);
     }
     let mut payload = serde_json::to_vec(urls).map_err(|e| e.to_string())?;
     payload.push(b'\n');
@@ -269,7 +266,7 @@ fn open_pipe(pipe: &str) -> io::Result<fs::File> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let wide: Vec<u16> = pipe.encode_utf16().chain(Some(0)).collect();
     loop {
-        match OpenOptions::new().read(true).write(true).open(pipe) {
+        match inertial_cli::pipe_options().open(pipe) {
             Ok(file) => return Ok(file),
             Err(error) if Instant::now() < deadline => match error.raw_os_error() {
                 Some(code) if code == ERROR_PIPE_BUSY as i32 => {

@@ -368,8 +368,86 @@ fn exchange(pipe: &str, request: &protocol::Request) -> Result<protocol::Respons
     serde_json::from_str(&line).map_err(|error| format!("Invalid agent response: {error}"))
 }
 
+#[cfg(windows)]
+pub fn pipe_options() -> OpenOptions {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .security_qos_flags(windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION);
+    options
+}
+
+#[cfg(windows)]
+fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u8; len as usize];
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let sid = user.User.Sid;
+        let sid_len = GetLengthSid(sid) as usize;
+        Some(std::slice::from_raw_parts(sid as *const u8, sid_len).to_vec())
+    }
+}
+
+#[cfg(windows)]
+pub fn verify_pipe_server(file: &fs::File) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "pipe server is not owned by the current user",
+        )
+    };
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) == 0 || pid == 0 {
+            return Err(denied());
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return Err(denied());
+        }
+        let server = process_user_sid(process);
+        CloseHandle(process);
+        let me = process_user_sid(GetCurrentProcess());
+        match (server, me) {
+            (Some(server), Some(me)) if server == me => Ok(pid),
+            _ => Err(denied()),
+        }
+    }
+}
+
 fn open_pipe(pipe: &str) -> io::Result<fs::File> {
-    match OpenOptions::new().read(true).write(true).open(pipe) {
+    let file = open_pipe_unchecked(pipe)?;
+    #[cfg(windows)]
+    verify_pipe_server(&file)?;
+    Ok(file)
+}
+
+fn open_pipe_unchecked(pipe: &str) -> io::Result<fs::File> {
+    match pipe_options().open(pipe) {
         Ok(file) => Ok(file),
         #[cfg(windows)]
         Err(error) if error.raw_os_error() == Some(231) => {
@@ -379,10 +457,7 @@ fn open_pipe(pipe: &str) -> io::Result<fs::File> {
             {
                 return Err(io::Error::last_os_error());
             }
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(String::from_utf16_lossy(&pipe[..pipe.len() - 1]))
+            pipe_options().open(String::from_utf16_lossy(&pipe[..pipe.len() - 1]))
         }
         Err(error) => Err(error),
     }

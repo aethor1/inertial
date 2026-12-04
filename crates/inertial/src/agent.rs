@@ -44,6 +44,12 @@ impl Credentials {
         Self::with_config(inertial_cli::Config::from_env()?)
     }
 
+    pub fn remove(self) {
+        if fs::read_to_string(&self.config.token_file).is_ok_and(|t| t.trim() == self.token) {
+            let _ = fs::remove_file(&self.config.token_file);
+        }
+    }
+
     pub fn pipe_name(&self) -> &str {
         &self.config.pipe
     }
@@ -351,6 +357,24 @@ impl Drop for AgentServer {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
+
+    #[test]
+    fn tokens_rotate_and_are_removed() {
+        let first = credentials();
+        let path = first.config.token_file.clone();
+        let second = Credentials::with_config(inertial_cli::Config {
+            pipe: first.config.pipe.clone(),
+            token_file: path.clone(),
+        })
+        .unwrap();
+        assert_ne!(first.token, second.token);
+        assert_eq!(fs::read_to_string(&path).unwrap(), second.token);
+        first.remove();
+        assert!(path.exists());
+        second.remove();
+        assert!(!path.exists());
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
 
     fn credentials() -> Credentials {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
