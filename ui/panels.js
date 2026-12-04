@@ -15,13 +15,17 @@ export function isOverlayOpen() {
   return currentOverlay !== null;
 }
 
-export function closeOverlay() {
+export function closeOverlay(restoreFocus = true) {
+  const target = currentOverlay?.returnFocusEl || null;
   const root = document.getElementById("overlay-root");
   if (root) {
     root.textContent = "";
     root.hidden = true;
   }
   currentOverlay = null;
+  if (restoreFocus && target && target.isConnected && typeof target.focus === "function") {
+    target.focus();
+  }
 }
 
 export function syncPanelsState(state) {
@@ -62,9 +66,21 @@ function isUrlLike(raw) {
   return /^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(:\d+)?(\/.*)?$/.test(s);
 }
 
+function getFocusableElements(container) {
+  return Array.from(
+    container.querySelectorAll(
+      'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((node) => !node.hidden && node.offsetParent !== null);
+}
+
 function mountOverlay(type, dialogEl) {
   const root = document.getElementById("overlay-root");
   if (!root) return;
+  const prevFocus = currentOverlay
+    ? currentOverlay.returnFocusEl
+    : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
+
   root.textContent = "";
   root.hidden = false;
 
@@ -73,10 +89,30 @@ function mountOverlay(type, dialogEl) {
   backdrop.addEventListener("pointerdown", (ev) => {
     if (ev.target === backdrop) closeOverlay();
   });
+  backdrop.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Tab" || ev.defaultPrevented) return;
+    const focusables = getFocusableElements(dialogEl);
+    if (!focusables.length) {
+      ev.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (ev.shiftKey) {
+      if (active === first || !dialogEl.contains(active)) {
+        ev.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dialogEl.contains(active)) {
+      ev.preventDefault();
+      first.focus();
+    }
+  });
   backdrop.appendChild(dialogEl);
   root.appendChild(backdrop);
 
-  currentOverlay = { type, dialog: dialogEl };
+  currentOverlay = { type, dialog: dialogEl, returnFocusEl: prevFocus };
   return currentOverlay;
 }
 
@@ -100,6 +136,10 @@ export function openPalette(state, initialQuery = "", options = {}) {
     ? "Search or enter URL for new tab..."
     : "Search, enter URL, or type a command...";
   input.value = initialQuery;
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-expanded", "true");
+  input.setAttribute("aria-controls", "palette-listbox");
   input.setAttribute("aria-label", isNewTabMode ? "URL or search for new tab" : "URL or command");
   inputRow.appendChild(input);
 
@@ -116,6 +156,7 @@ export function openPalette(state, initialQuery = "", options = {}) {
   inputRow.appendChild(hint);
 
   const list = document.createElement("div");
+  list.id = "palette-listbox";
   list.className = "palette-list";
   list.setAttribute("role", "listbox");
 
@@ -250,43 +291,55 @@ export function openPalette(state, initialQuery = "", options = {}) {
       });
     }
 
-    const tabs = (lastState?.tabs || []).filter((t) => {
-      if (!ql) return true;
-      const ws = workspaceMap.get(t.workspace);
-      return (
-        (t.title || "").toLowerCase().includes(ql) ||
-        (t.url || "").toLowerCase().includes(ql) ||
-        (ws?.name || "").toLowerCase().includes(ql)
-      );
-    });
+    const MAX_PALETTE_ITEMS = 50;
+    const MAX_PALETTE_TABS = ql ? 40 : 30;
+    const allTabs = lastState?.tabs || [];
+    let matchedTabs = 0;
+    let addedTabs = 0;
 
-    for (const t of tabs) {
+    for (const t of allTabs) {
       const ws = workspaceMap.get(t.workspace);
-      out.push({
-        kind: "tab",
-        tab: t,
-        title: t.title || t.url,
-        subtitle: t.url,
-        badge: ws ? ws.name : "",
-        run: () => sendFn({ cmd: "tab.activate", id: t.id })
-      });
+      if (ql) {
+        const match =
+          (t.title || "").toLowerCase().includes(ql) ||
+          (t.url || "").toLowerCase().includes(ql) ||
+          (ws?.name || "").toLowerCase().includes(ql);
+        if (!match) continue;
+      }
+      matchedTabs++;
+      if (addedTabs < MAX_PALETTE_TABS) {
+        addedTabs++;
+        out.push({
+          kind: "tab",
+          tab: t,
+          title: t.title || t.url,
+          subtitle: t.url,
+          badge: ws ? ws.name : "",
+          run: () => sendFn({ cmd: "tab.activate", id: t.id })
+        });
+      }
     }
 
     const cmds = buildCommands().filter((c) => {
       if (!ql) return true;
       return c.title.toLowerCase().includes(ql) || c.subtitle.toLowerCase().includes(ql);
     });
-    out.push(...cmds);
+    for (const cmd of cmds) {
+      if (out.length >= MAX_PALETTE_ITEMS) break;
+      out.push(cmd);
+    }
 
-    return out;
+    return { items: out.slice(0, MAX_PALETTE_ITEMS), truncatedTabs: Math.max(0, matchedTabs - addedTabs) };
   };
 
   const renderList = () => {
-    items = computeItems(input.value);
+    const result = computeItems(input.value);
+    items = result.items;
     if (selectedIndex >= items.length) selectedIndex = Math.max(0, items.length - 1);
     list.textContent = "";
 
     if (!items.length) {
+      input.removeAttribute("aria-activedescendant");
       const empty = document.createElement("div");
       empty.className = "palette-empty";
       empty.textContent = "No matching tabs or commands";
@@ -294,9 +347,12 @@ export function openPalette(state, initialQuery = "", options = {}) {
       return;
     }
 
+    const frag = document.createDocumentFragment();
     items.forEach((item, idx) => {
       const row = document.createElement("button");
       row.type = "button";
+      row.id = `palette-opt-${idx}`;
+      row.tabIndex = -1;
       row.className = "palette-item";
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", String(idx === selectedIndex));
@@ -344,17 +400,30 @@ export function openPalette(state, initialQuery = "", options = {}) {
         item.run();
       });
 
-      list.appendChild(row);
+      frag.appendChild(row);
     });
+
+    if (result.truncatedTabs > 0) {
+      const more = document.createElement("div");
+      more.className = "palette-empty";
+      more.textContent = `${result.truncatedTabs} more tabs hidden — type to filter`;
+      frag.appendChild(more);
+    }
+
+    list.appendChild(frag);
+    input.setAttribute("aria-activedescendant", `palette-opt-${selectedIndex}`);
   };
 
   const updateSelection = () => {
-    const rows = list.children;
+    const rows = list.querySelectorAll(".palette-item");
     for (let i = 0; i < rows.length; i++) {
       const active = i === selectedIndex;
       rows[i].classList.toggle("selected", active);
       rows[i].setAttribute("aria-selected", String(active));
-      if (active) rows[i].scrollIntoView({ block: "nearest" });
+      if (active) {
+        rows[i].scrollIntoView({ block: "nearest" });
+        input.setAttribute("aria-activedescendant", rows[i].id);
+      }
     }
   };
 
@@ -364,9 +433,18 @@ export function openPalette(state, initialQuery = "", options = {}) {
   });
 
   dialog.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
+    if (ev.key === "Escape" && !ev.shiftKey) {
       ev.preventDefault();
       closeOverlay();
+    } else if (ev.key === "Tab") {
+      ev.preventDefault();
+      if (items.length) {
+        selectedIndex = ev.shiftKey
+          ? (selectedIndex - 1 + items.length) % items.length
+          : (selectedIndex + 1) % items.length;
+        updateSelection();
+      }
+      if (document.activeElement !== input) input.focus();
     } else if (ev.key === "ArrowDown") {
       ev.preventDefault();
       if (items.length) {
@@ -427,7 +505,7 @@ function makePanelShell(title, iconName) {
   dialog.appendChild(head);
   dialog.appendChild(body);
   dialog.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
+    if (ev.key === "Escape" && !ev.shiftKey) {
       ev.preventDefault();
       closeOverlay();
     }
@@ -436,24 +514,42 @@ function makePanelShell(title, iconName) {
   return { dialog, body, closeBtn };
 }
 
+function updateSwitchState(btn, checked) {
+  const on = Boolean(checked);
+  btn.classList.toggle("on", on);
+  btn.setAttribute("aria-checked", String(on));
+}
+
 function createSwitch(checked, labelText, onChange) {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "switch";
   btn.setAttribute("role", "switch");
-  btn.setAttribute("aria-checked", String(Boolean(checked)));
   btn.setAttribute("aria-label", labelText);
-  if (checked) btn.classList.add("on");
+  updateSwitchState(btn, checked);
   const thumb = document.createElement("span");
   thumb.className = "switch-thumb";
   btn.appendChild(thumb);
-  btn.addEventListener("click", () => onChange(!checked));
+  btn.addEventListener("click", () => {
+    const next = btn.getAttribute("aria-checked") !== "true";
+    onChange(next);
+  });
   return btn;
 }
 
 function renderSettingsBody(body, state) {
-  body.textContent = "";
   const settings = state?.settings || {};
+
+  if (body._controls) {
+    updateSwitchState(body._controls.agentSwitch, Boolean(state?.agentEnabled));
+    body._controls.sleepSelect.value = settings.sleepAggressiveness || "balanced";
+    body._controls.batSelect.value = settings.batterySaverBehaviour || "auto";
+    body._controls.reduceCb.checked = settings.reduceAnimationsOnBatterySaver !== false;
+    updateSwitchState(body._controls.compactSwitch, Boolean(state?.compact));
+    return;
+  }
+
+  body.textContent = "";
 
   const addRow = (title, desc, control) => {
     const row = document.createElement("div");
@@ -473,12 +569,13 @@ function renderSettingsBody(body, state) {
     body.appendChild(row);
   };
 
+  const agentSwitch = createSwitch(Boolean(state?.agentEnabled), "Toggle agent control", (next) => {
+    sendFn({ cmd: "agent.toggle", enabled: next });
+  });
   addRow(
     "Agent Control",
     "Allow local CLI agents to connect via authenticated Windows named pipe.",
-    createSwitch(Boolean(state?.agentEnabled), "Toggle agent control", (next) => {
-      sendFn({ cmd: "agent.toggle", enabled: next });
-    })
+    agentSwitch
   );
 
   const sleepSelect = document.createElement("select");
@@ -546,13 +643,16 @@ function renderSettingsBody(body, state) {
     reduceLabel
   );
 
+  const compactSwitch = createSwitch(Boolean(state?.compact), "Toggle compact mode", () => {
+    sendFn({ cmd: "compact.toggle" });
+  });
   addRow(
     "Compact Mode",
     "Hide sidebar until hovering the left edge.",
-    createSwitch(Boolean(state?.compact), "Toggle compact mode", () => {
-      sendFn({ cmd: "compact.toggle" });
-    })
+    compactSwitch
   );
+
+  body._controls = { agentSwitch, sleepSelect, batSelect, reduceCb, compactSwitch };
 }
 
 export function openSettings(state) {
@@ -565,6 +665,29 @@ export function openSettings(state) {
 }
 
 function renderModsBody(body, mods) {
+  const focusedFile = body.contains(document.activeElement)
+    ? document.activeElement?.dataset?.modFile || null
+    : null;
+  const existingMap = body._modRows;
+  const nextFiles = mods.map((m) => m.file);
+  const sameFiles =
+    existingMap &&
+    existingMap.size === nextFiles.length &&
+    nextFiles.every((file) => existingMap.has(file));
+
+  if (sameFiles && nextFiles.length > 0) {
+    for (const mod of mods) {
+      const entry = existingMap.get(mod.file);
+      if (!entry) continue;
+      const previewText = (mod.css || "").replace(/\s+/g, " ").trim().slice(0, 96);
+      if (entry.preview.textContent !== previewText) {
+        entry.preview.textContent = previewText;
+      }
+      updateSwitchState(entry.sw, Boolean(mod.enabled));
+    }
+    return;
+  }
+
   body.textContent = "";
   const desc = document.createElement("p");
   desc.className = "modal-note";
@@ -572,12 +695,16 @@ function renderModsBody(body, mods) {
   body.appendChild(desc);
 
   if (!mods.length) {
+    body._modRows = new Map();
     const empty = document.createElement("div");
     empty.className = "modal-empty";
     empty.textContent = "No CSS mods installed.";
     body.appendChild(empty);
     return;
   }
+
+  const rowMap = new Map();
+  let refocusBtn = null;
 
   for (const mod of mods) {
     const row = document.createElement("div");
@@ -597,10 +724,20 @@ function renderModsBody(body, mods) {
     const sw = createSwitch(Boolean(mod.enabled), `Toggle ${mod.file}`, (next) => {
       sendFn({ cmd: "mods.toggle", file: mod.file, enabled: next });
     });
+    sw.dataset.modFile = mod.file;
+    if (focusedFile && mod.file === focusedFile) {
+      refocusBtn = sw;
+    }
 
     row.appendChild(info);
     row.appendChild(sw);
     body.appendChild(row);
+    rowMap.set(mod.file, { row, preview, sw });
+  }
+
+  body._modRows = rowMap;
+  if (refocusBtn) {
+    refocusBtn.focus({ preventScroll: true });
   }
 }
 
@@ -659,6 +796,7 @@ export function openWorkspaceDialog(mode, workspace = null) {
 
   const form = document.createElement("form");
   form.className = "ws-form";
+  form.noValidate = true;
 
   const theme = isEdit
     ? workspace.theme
@@ -680,7 +818,19 @@ export function openWorkspaceDialog(mode, workspace = null) {
   nameInput.required = true;
   nameInput.value = isEdit ? workspace.name : "";
   nameInput.placeholder = "Workspace name";
+  const nameError = document.createElement("div");
+  nameError.className = "form-error error";
+  nameError.setAttribute("role", "alert");
+  nameError.hidden = true;
+  nameInput.addEventListener("input", () => {
+    if (nameInput.value.trim()) {
+      nameError.hidden = true;
+      nameError.textContent = "";
+      nameInput.removeAttribute("aria-invalid");
+    }
+  });
   nameLabel.appendChild(nameInput);
+  nameLabel.appendChild(nameError);
   form.appendChild(nameLabel);
 
   const iconField = document.createElement("div");
@@ -932,7 +1082,13 @@ export function openWorkspaceDialog(mode, workspace = null) {
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     const name = nameInput.value.trim();
-    if (!name) return;
+    if (!name) {
+      nameError.textContent = "Please enter a workspace name.";
+      nameError.hidden = false;
+      nameInput.setAttribute("aria-invalid", "true");
+      nameInput.focus();
+      return;
+    }
     const gradient = useThirdStop
       ? [stop1.input.value, stop2.input.value, stop3.input.value]
       : [stop1.input.value, stop2.input.value];
@@ -961,6 +1117,7 @@ export function openPromptDialog({ title, label, value = "", placeholder = "", s
 
   const form = document.createElement("form");
   form.className = "ws-form";
+  form.noValidate = true;
 
   const field = document.createElement("label");
   field.className = "form-field";
@@ -973,8 +1130,20 @@ export function openPromptDialog({ title, label, value = "", placeholder = "", s
   input.required = true;
   input.value = value;
   input.placeholder = placeholder;
+  const errEl = document.createElement("div");
+  errEl.className = "form-error error";
+  errEl.setAttribute("role", "alert");
+  errEl.hidden = true;
+  input.addEventListener("input", () => {
+    if (input.value.trim()) {
+      errEl.hidden = true;
+      errEl.textContent = "";
+      input.removeAttribute("aria-invalid");
+    }
+  });
   field.appendChild(lbl);
   field.appendChild(input);
+  field.appendChild(errEl);
   form.appendChild(field);
 
   const actions = document.createElement("div");
@@ -997,7 +1166,13 @@ export function openPromptDialog({ title, label, value = "", placeholder = "", s
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     const v = input.value.trim();
-    if (!v) return;
+    if (!v) {
+      errEl.textContent = `Please enter a ${label.toLowerCase()}.`;
+      errEl.hidden = false;
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+      return;
+    }
     closeOverlay();
     onSubmit(v);
   });
