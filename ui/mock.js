@@ -443,7 +443,7 @@
         url: "https://doc.rust-lang.org/std/sync/index.html",
         title: "std::sync - Rust Documentation",
         favicon: ICONS.rust,
-        loading: true,
+        loading: false,
         audible: false,
         muted: false,
         sleep: "live",
@@ -501,6 +501,7 @@
   let nextPid = 5100;
   let lastLayout = null;
   let booted = false;
+  const closedTabs = [];
 
   const listeners = new Map();
 
@@ -910,6 +911,8 @@
     const ws = findWorkspace(wsId);
     if (!ws) return;
     state.activeWorkspace = ws.id;
+    state.split = null;
+    state.glance = null;
     const recent = pickMostRecentTab(ws.id);
     if (recent) {
       state.activeTab = recent.id;
@@ -927,7 +930,13 @@
       return t.id === tabId;
     });
     if (idx === -1) return false;
-    state.tabs.splice(idx, 1);
+    const removed = state.tabs.splice(idx, 1)[0];
+    if (removed) {
+      closedTabs.push(clone(removed));
+      if (closedTabs.length > 30) {
+        closedTabs.shift();
+      }
+    }
     removeTabProc(tabId);
 
     if (state.split && Array.isArray(state.split.tabIds)) {
@@ -1013,6 +1022,7 @@
         state.tabs.push(tab);
         state.activeWorkspace = wsId;
         state.activeTab = tab.id;
+        state.split = null;
         ensureTabProc(tab);
         scheduleStateEmit();
         break;
@@ -1023,6 +1033,9 @@
         if (!tab) return;
         state.activeTab = tab.id;
         state.activeWorkspace = tab.workspace;
+        if (state.split && Array.isArray(state.split.tabIds) && !state.split.tabIds.includes(tab.id)) {
+          state.split = null;
+        }
         tab.sleep = "live";
         tab.lastActive = Date.now();
         ensureTabProc(tab);
@@ -1037,22 +1050,53 @@
         break;
       }
 
+      case "tab.reopen": {
+        if (closedTabs.length === 0) return;
+        const tab = closedTabs.pop();
+        if (!findWorkspace(tab.workspace)) {
+          tab.workspace = state.activeWorkspace;
+          delete tab.folder;
+        } else if (tab.folder) {
+          const f = findFolder(tab.folder);
+          if (!f || f.workspace !== tab.workspace) {
+            delete tab.folder;
+          }
+        }
+        tab.sleep = "live";
+        tab.loading = false;
+        tab.audible = false;
+        tab.lastActive = Date.now();
+        state.tabs.push(tab);
+        state.activeWorkspace = tab.workspace;
+        state.activeTab = tab.id;
+        state.split = null;
+        ensureTabProc(tab);
+        scheduleStateEmit();
+        break;
+      }
+
       case "tab.move": {
         const tabIdx = state.tabs.findIndex(function (t) {
           return t.id === msg.id;
         });
         if (tabIdx === -1) return;
         const tab = state.tabs[tabIdx];
+        const prevWorkspace = tab.workspace;
         if (msg.workspace && findWorkspace(msg.workspace)) {
           tab.workspace = msg.workspace;
         }
-        if (Object.prototype.hasOwnProperty.call(msg, "folder")) {
+        const hasFolderField = Object.prototype.hasOwnProperty.call(msg, "folder");
+        if (hasFolderField) {
           if (msg.folder) {
+            const targetFolder = findFolder(msg.folder);
+            if (!targetFolder || targetFolder.workspace !== tab.workspace) return;
             tab.folder = msg.folder;
             tab.pinned = false;
           } else {
             delete tab.folder;
           }
+        } else if (prevWorkspace !== tab.workspace) {
+          delete tab.folder;
         }
         state.tabs.splice(tabIdx, 1);
         const wsPositions = [];
@@ -1069,6 +1113,16 @@
           state.tabs.splice(wsPositions[wsPositions.length - 1] + 1, 0, tab);
         } else {
           state.tabs.splice(wsPositions[targetIndex], 0, tab);
+        }
+        if (prevWorkspace !== tab.workspace && state.split && Array.isArray(state.split.tabIds) && state.split.tabIds.includes(tab.id)) {
+          state.split = null;
+        }
+        if (state.activeTab === tab.id) {
+          state.activeWorkspace = tab.workspace;
+          tab.lastActive = Date.now();
+          if (state.split && Array.isArray(state.split.tabIds) && !state.split.tabIds.includes(tab.id)) {
+            state.split = null;
+          }
         }
         scheduleStateEmit();
         break;
@@ -1172,6 +1226,8 @@
         });
         state.activeWorkspace = id;
         state.activeTab = null;
+        state.split = null;
+        state.glance = null;
         scheduleStateEmit();
         break;
       }
@@ -1275,7 +1331,9 @@
           name: msg.name || "New Folder",
           collapsed: false
         };
-        if (msg.parent && findFolder(msg.parent)) {
+        if (msg.parent) {
+          const parentFolder = findFolder(msg.parent);
+          if (!parentFolder || parentFolder.workspace !== wsId || parentFolder.parent) return;
           folder.parent = msg.parent;
         }
         state.folders.push(folder);
@@ -1286,6 +1344,28 @@
       case "folder.update": {
         const folder = findFolder(msg.id);
         if (!folder) return;
+        if (Object.prototype.hasOwnProperty.call(msg, "parent")) {
+          if (msg.parent === null) {
+            delete folder.parent;
+          } else if (typeof msg.parent === "string") {
+            const parentFolder = findFolder(msg.parent);
+            const hasChildren = state.folders.some(function (f) {
+              return f.parent === folder.id;
+            });
+            if (
+              !parentFolder ||
+              parentFolder.id === folder.id ||
+              parentFolder.workspace !== folder.workspace ||
+              parentFolder.parent ||
+              hasChildren
+            ) {
+              return;
+            }
+            folder.parent = msg.parent;
+          } else {
+            return;
+          }
+        }
         if (typeof msg.name === "string") folder.name = msg.name;
         if (typeof msg.collapsed === "boolean") folder.collapsed = msg.collapsed;
         scheduleStateEmit();

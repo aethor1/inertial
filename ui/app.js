@@ -17,18 +17,22 @@ let state = null;
 let modsList = [];
 let sidebarWidth = 256;
 let dragTabId = null;
+let dragFolderId = null;
 let layoutRaf = 0;
 let splitRaf = 0;
 let lastLayoutKey = "";
 let lastSplitKey = "null";
 let lastSplitRenderKey = "";
 let lastGlanceKey = "";
+let glanceReturnFocusEl = null;
 let peekHideTimer = 0;
+let lastPower = { onBattery: false, batterySaver: false, percent: 100 };
 
 let wsThemeEl = null;
 let lastThemeMode = "";
 let lastThemeCss = "";
 let themeAccent = "#6d8cff";
+let themeAccentFg = "#0b0e14";
 let themeGradCss = "linear-gradient(145deg, #171b2e, #1f2544, #2a1f3d)";
 let themeGrain = "0.22";
 
@@ -144,11 +148,58 @@ function ensureThemeStyleEl() {
   return wsThemeEl;
 }
 
+function parseColorRgb(colorStr) {
+  const s = String(colorStr || "").trim();
+  const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hex) {
+    const h = hex[1].length === 3
+      ? hex[1][0] + hex[1][0] + hex[1][1] + hex[1][1] + hex[1][2] + hex[1][2]
+      : hex[1];
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+  const rgb = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgb) {
+    return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
+  }
+  return null;
+}
+
+function relativeLuminance(rgb) {
+  const lin = rgb.map((c) => {
+    const v = c / 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+}
+
+function computeContrastFg(colorStr) {
+  const rgb = parseColorRgb(colorStr);
+  if (!rgb) return "#ffffff";
+  const l = relativeLuminance(rgb);
+  const whiteRatio = 1.05 / (l + 0.05);
+  const darkRgb = [11, 14, 20];
+  const darkL = relativeLuminance(darkRgb);
+  const darkRatio = (l + 0.05) / (darkL + 0.05);
+  if (whiteRatio >= darkRatio) {
+    return whiteRatio >= 4.5 ? "#ffffff" : "#000000";
+  }
+  return darkRatio >= 4.5 ? "#0b0e14" : "#000000";
+}
+
 function syncThemeStyle() {
-  const css = `:root{--accent:${themeAccent};--ws-gradient:${themeGradCss};--grain:${themeGrain};--sidebar-width:${Math.round(sidebarWidth)}px}`;
+  const css = `:root{--accent:${themeAccent};--accent-fg:${themeAccentFg};--ws-gradient:${themeGradCss};--grain:${themeGrain};--sidebar-width:${Math.round(sidebarWidth)}px}`;
   if (css === lastThemeCss) return;
   lastThemeCss = css;
   ensureThemeStyleEl().textContent = css;
+}
+
+function refreshModAccentContrast() {
+  const computedAccent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+  const nextFg = computeContrastFg(computedAccent || themeAccent);
+  if (nextFg !== themeAccentFg) {
+    themeAccentFg = nextFg;
+    syncThemeStyle();
+  }
 }
 
 function applyTheme(ws) {
@@ -160,12 +211,26 @@ function applyTheme(ws) {
     document.documentElement.dataset.theme = nextMode;
   }
   themeAccent = accent || "#6d8cff";
+  themeAccentFg = computeContrastFg(themeAccent);
   const stops = Array.isArray(gradient) && gradient.length ? gradient : ["#171b2e", "#222844"];
   themeGradCss = stops.length === 1
     ? `linear-gradient(145deg, ${stops[0]}, ${stops[0]})`
     : `linear-gradient(145deg, ${stops.join(", ")})`;
   themeGrain = String(typeof grain === "number" ? Math.max(0, Math.min(1, grain)) : 0.2);
   syncThemeStyle();
+  refreshModAccentContrast();
+}
+
+function syncBatterySaverClass() {
+  const settings = state?.settings || {};
+  const behaviour = settings.batterySaverBehaviour || "auto";
+  const reduceAnims = settings.reduceAnimationsOnBatterySaver !== false;
+  const effectiveSaver = behaviour === "always"
+    ? true
+    : behaviour === "never"
+      ? false
+      : Boolean(lastPower?.batterySaver);
+  document.body.classList.toggle("battery-saver", effectiveSaver && reduceAnims);
 }
 
 function applyMods(mods) {
@@ -200,6 +265,7 @@ function applyMods(mods) {
       styleEl.textContent = css;
     }
   }
+  refreshModAccentContrast();
   syncPanelsMods(modsList);
 }
 
@@ -229,12 +295,27 @@ function reportLayout(force = false) {
 
 function openSplitWithLayout(layout) {
   if (!state) return;
-  if (state.split && state.split.tabIds.length >= 2) {
-    send({ cmd: "split.open", tabIds: state.split.tabIds, layout });
-    return;
-  }
   const tabs = workspaceTabs(state.activeWorkspace);
   if (tabs.length < 2) return;
+  if (state.split && state.split.tabIds.length >= 2) {
+    const validIds = state.split.tabIds.filter((id) => tabById.get(id)?.workspace === state.activeWorkspace);
+    if (validIds.length >= 2) {
+      if (layout === "grid" && validIds.length < Math.min(4, tabs.length)) {
+        const seen = new Set(validIds);
+        const targetCount = Math.min(4, tabs.length);
+        const lastIdx = Math.max(0, tabs.findIndex((t) => t.id === validIds[validIds.length - 1]));
+        for (let step = 1; step <= tabs.length && validIds.length < targetCount; step++) {
+          const candidate = tabs[(lastIdx + step) % tabs.length];
+          if (!seen.has(candidate.id)) {
+            seen.add(candidate.id);
+            validIds.push(candidate.id);
+          }
+        }
+      }
+      send({ cmd: "split.open", tabIds: validIds, layout });
+      return;
+    }
+  }
   const activeIdx = Math.max(0, tabs.findIndex((t) => t.id === state.activeTab));
   const count = layout === "grid" ? Math.min(4, tabs.length) : 2;
   const tabIds = [];
@@ -492,6 +573,8 @@ function openTabContextMenu(tab, x, y, anchorEl) {
     });
   }
 
+  const alreadyEssential = (state.essentials || []).some((e) => e.url === tab.url);
+
   const items = [
     {
       label: tab.pinned ? "Unpin Tab" : "Pin Tab",
@@ -501,6 +584,8 @@ function openTabContextMenu(tab, x, y, anchorEl) {
     {
       label: "Add to Essentials",
       icon: "star",
+      checked: alreadyEssential ? true : undefined,
+      disabled: alreadyEssential,
       action: () => send({ cmd: "essential.add", tabId: tab.id })
     },
     { separator: true },
@@ -545,7 +630,7 @@ function openTabContextMenu(tab, x, y, anchorEl) {
       children: otherWorkspaces.map((w) => ({
         label: w.name,
         icon: w.icon || "globe",
-        action: () => send({ cmd: "tab.move", id: tab.id, index: 0, workspace: w.id })
+        action: () => send({ cmd: "tab.move", id: tab.id, index: 0, workspace: w.id, folder: null })
       }))
     });
   }
@@ -564,37 +649,64 @@ function openTabContextMenu(tab, x, y, anchorEl) {
 }
 
 function openFolderContextMenu(folder, x, y, anchorEl) {
-  openMenu(
-    [
-      {
-        label: "Rename Folder",
-        icon: "edit",
-        action: () => {
-          openPromptDialog({
-            title: "Rename Folder",
-            label: "Folder Name",
-            value: folder.name,
-            onSubmit: (nextName) => send({ cmd: "folder.update", id: folder.id, name: nextName })
-          });
-        }
-      },
-      {
-        label: folder.collapsed ? "Expand Folder" : "Collapse Folder",
-        icon: folder.collapsed ? "chevronDown" : "chevronRight",
-        action: () => send({ cmd: "folder.update", id: folder.id, collapsed: !folder.collapsed })
-      },
-      { separator: true },
-      {
-        label: "Delete Folder",
-        icon: "trash",
-        danger: true,
-        action: () => send({ cmd: "folder.delete", id: folder.id })
+  const items = [
+    {
+      label: "Rename Folder",
+      icon: "edit",
+      action: () => {
+        openPromptDialog({
+          title: "Rename Folder",
+          label: "Folder Name",
+          value: folder.name,
+          onSubmit: (nextName) => send({ cmd: "folder.update", id: folder.id, name: nextName })
+        });
       }
-    ],
-    x,
-    y,
-    anchorEl
+    }
+  ];
+
+  if (!folder.parent) {
+    items.push({
+      label: "New Subfolder",
+      icon: "folderPlus",
+      action: () => {
+        openPromptDialog({
+          title: "New Subfolder",
+          label: "Subfolder Name",
+          placeholder: "Saved Articles, Notes...",
+          submitLabel: "Create",
+          onSubmit: (name) => send({
+            cmd: "folder.create",
+            name,
+            workspace: state.activeWorkspace,
+            parent: folder.id
+          })
+        });
+      }
+    });
+  } else {
+    items.push({
+      label: "Move to Top Level",
+      icon: "folder",
+      action: () => send({ cmd: "folder.update", id: folder.id, parent: null })
+    });
+  }
+
+  items.push(
+    {
+      label: folder.collapsed ? "Expand Folder" : "Collapse Folder",
+      icon: folder.collapsed ? "chevronDown" : "chevronRight",
+      action: () => send({ cmd: "folder.update", id: folder.id, collapsed: !folder.collapsed })
+    },
+    { separator: true },
+    {
+      label: "Delete Folder",
+      icon: "trash",
+      danger: true,
+      action: () => send({ cmd: "folder.delete", id: folder.id })
+    }
   );
+
+  openMenu(items, x, y, anchorEl);
 }
 
 function buildTabAccessibleName(tab, displayTitle) {
@@ -769,6 +881,7 @@ function getOrUpdateFolderBlock(folder, childFoldersMap, tabsByFolder, splitIdSe
     headerBtn.type = "button";
     headerBtn.className = "folder-row";
     headerBtn.dataset.folderId = folder.id;
+    headerBtn.draggable = true;
     headerBtn.setAttribute("role", "treeitem");
     headerBtn.tabIndex = -1;
 
@@ -1234,10 +1347,17 @@ function startGridDrag(ev, axis, colRatio, rowRatio, count, containerEl) {
 
 function renderSplit(splitKey) {
   const split = state.split;
+  const activeWs = state.activeWorkspace;
+  const validSplitIds = split && Array.isArray(split.tabIds)
+    ? split.tabIds.filter((id) => {
+      const t = tabById.get(id);
+      return t && t.workspace === activeWs;
+    })
+    : [];
   let renderKey = "null";
-  if (split && Array.isArray(split.tabIds) && split.tabIds.length >= 2) {
+  if (validSplitIds.length >= 2) {
     let meta = "";
-    for (const id of split.tabIds) {
+    for (const id of validSplitIds) {
       const t = tabById.get(id);
       meta += `|${id}:${state.activeTab === id ? 1 : 0}:${t?.title || ""}:${t?.url || ""}:${t?.favicon || ""}`;
     }
@@ -1258,17 +1378,35 @@ function renderSplit(splitKey) {
   const layout = split.layout || "row";
   el.splitLayer.classList.add(`layout-${layout}`);
 
-  const ids = split.tabIds;
+  const ids = validSplitIds;
   const n = ids.length;
   const rawRatios = Array.isArray(split.ratios) && split.ratios.length >= 2
     ? split.ratios
     : ids.map(() => 1 / n);
 
-  const makePane = (tabId) => {
+  const closePaneIdx = layout === "column" ? 0 : layout === "grid" ? 1 : n - 1;
+
+  const makeCloseSplitBtn = () => {
+    const closeSplitBtn = document.createElement("button");
+    closeSplitBtn.type = "button";
+    closeSplitBtn.className = "split-close-btn";
+    closeSplitBtn.setAttribute("aria-label", "Close split view");
+    closeSplitBtn.appendChild(createIcon("close"));
+    const lbl = document.createElement("span");
+    lbl.textContent = "Unsplit";
+    closeSplitBtn.appendChild(lbl);
+    closeSplitBtn.addEventListener("click", () => send({ cmd: "split.close" }));
+    return closeSplitBtn;
+  };
+
+  const makePane = (tabId, withCloseBtn) => {
     const tab = tabById.get(tabId);
     const pane = document.createElement("div");
     pane.className = "split-pane";
     if (state.activeTab === tabId) pane.classList.add("active");
+
+    const header = document.createElement("div");
+    header.className = "split-pane-header";
 
     const bar = document.createElement("div");
     bar.className = "split-pane-bar";
@@ -1281,6 +1419,10 @@ function renderSplit(splitKey) {
     titleBtn.textContent = (tab ? tab.title || tab.url : tabId) || "Tab";
     titleBtn.addEventListener("click", () => send({ cmd: "tab.activate", id: tabId }));
     bar.appendChild(titleBtn);
+    header.appendChild(bar);
+    if (withCloseBtn) {
+      header.appendChild(makeCloseSplitBtn());
+    }
 
     const body = document.createElement("div");
     body.className = "split-pane-body";
@@ -1288,7 +1430,7 @@ function renderSplit(splitKey) {
       if (state.activeTab !== tabId) send({ cmd: "tab.activate", id: tabId });
     });
 
-    pane.appendChild(bar);
+    pane.appendChild(header);
     pane.appendChild(body);
     return pane;
   };
@@ -1322,7 +1464,7 @@ function renderSplit(splitKey) {
     el.splitLayer.style.gridTemplateRows = n > 2 ? `${rowRatio * 100}% ${(1 - rowRatio) * 100}%` : "100%";
 
     ids.forEach((tabId, i) => {
-      const pane = makePane(tabId);
+      const pane = makePane(tabId, i === closePaneIdx);
       if (n === 3 && i === 2) {
         pane.style.gridColumn = "1 / -1";
       }
@@ -1356,7 +1498,7 @@ function renderSplit(splitKey) {
     const norm = ids.map((_, i) => (rawRatios[i] ?? 1 / n) / sum);
 
     ids.forEach((tabId, i) => {
-      const pane = makePane(tabId);
+      const pane = makePane(tabId, i === closePaneIdx);
       pane.style.flex = `${norm[i]} 1 0%`;
       el.splitLayer.appendChild(pane);
 
@@ -1370,35 +1512,39 @@ function renderSplit(splitKey) {
       }
     });
   }
-
-  const closeSplitBtn = document.createElement("button");
-  closeSplitBtn.type = "button";
-  closeSplitBtn.className = "split-close-btn";
-  closeSplitBtn.setAttribute("aria-label", "Close split view");
-  closeSplitBtn.appendChild(createIcon("close"));
-  const lbl = document.createElement("span");
-  lbl.textContent = "Unsplit";
-  closeSplitBtn.appendChild(lbl);
-  closeSplitBtn.addEventListener("click", () => send({ cmd: "split.close" }));
-  el.splitLayer.appendChild(closeSplitBtn);
 }
 
 function renderGlance() {
   const glanceKey = state.glance ? `${state.glance.url || ""}\0${state.glance.title || ""}` : "null";
   if (glanceKey === lastGlanceKey) return;
+  const wasOpen = lastGlanceKey !== "" && lastGlanceKey !== "null";
   lastGlanceKey = glanceKey;
 
   el.glanceLayer.textContent = "";
   if (!state.glance) {
     el.glanceLayer.hidden = true;
+    if (wasOpen && glanceReturnFocusEl && glanceReturnFocusEl.isConnected && !isOverlayOpen()) {
+      glanceReturnFocusEl.focus();
+    }
+    glanceReturnFocusEl = null;
     return;
+  }
+  if (!wasOpen) {
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl !== document.body && !el.glanceLayer.contains(activeEl)) {
+      glanceReturnFocusEl = activeEl;
+    } else {
+      glanceReturnFocusEl = null;
+    }
   }
   el.glanceLayer.hidden = false;
 
   const frame = document.createElement("div");
   frame.className = "glance-frame";
   frame.setAttribute("role", "dialog");
+  frame.setAttribute("aria-modal", "true");
   frame.setAttribute("aria-label", state.glance.title || "Glance preview");
+  frame.tabIndex = -1;
 
   const header = document.createElement("div");
   header.className = "glance-header";
@@ -1443,7 +1589,22 @@ function renderGlance() {
 
   frame.appendChild(header);
   frame.appendChild(body);
+  frame.addEventListener("keydown", (ev) => {
+    if (ev.key === "Tab") {
+      const focusables = [expandBtn, closeBtn];
+      const idx = focusables.indexOf(document.activeElement);
+      ev.preventDefault();
+      if (ev.shiftKey) {
+        focusables[idx <= 0 ? focusables.length - 1 : idx - 1].focus();
+      } else {
+        focusables[idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1].focus();
+      }
+    }
+  });
   el.glanceLayer.appendChild(frame);
+  if (!isOverlayOpen()) {
+    closeBtn.focus();
+  }
 }
 
 function render() {
@@ -1456,12 +1617,17 @@ function render() {
 
   const ws = activeWorkspaceObj();
   applyTheme(ws);
+  syncBatterySaverClass();
 
   const wasCompact = document.body.classList.contains("compact");
   const isCompact = Boolean(state.compact);
   if (wasCompact !== isCompact) {
     document.body.classList.toggle("compact", isCompact);
-    if (!isCompact) {
+    if (isCompact) {
+      if (el.sidebar.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
+    } else {
       document.body.classList.remove("sidebar-peek");
       el.sidebar.style.willChange = "";
     }
@@ -1763,23 +1929,66 @@ function wireSidebarDelegation() {
     });
   };
 
+  const canNestFolder = (childId, targetParentId) => {
+    if (!state || !childId || !targetParentId || childId === targetParentId) return false;
+    const child = (state.folders || []).find((f) => f.id === childId);
+    const target = (state.folders || []).find((f) => f.id === targetParentId);
+    if (!child || !target) return false;
+    if (child.workspace !== target.workspace) return false;
+    if (target.parent) return false;
+    if (child.parent === target.id) return false;
+    const hasChildren = (state.folders || []).some((f) => f.parent === child.id);
+    return !hasChildren;
+  };
+
   el.tabsScroll.addEventListener("dragstart", (ev) => {
     const row = ev.target.closest(".tab-item[data-tab-id]");
-    if (!row) return;
-    dragTabId = row.dataset.tabId;
-    row.classList.add("dragging");
-    ev.dataTransfer.effectAllowed = "move";
-    ev.dataTransfer.setData("text/plain", dragTabId);
+    if (row) {
+      dragTabId = row.dataset.tabId;
+      dragFolderId = null;
+      row.classList.add("dragging");
+      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.setData("text/plain", dragTabId);
+      return;
+    }
+    const folderRow = ev.target.closest(".folder-row[data-folder-id]");
+    if (folderRow) {
+      dragFolderId = folderRow.dataset.folderId;
+      dragTabId = null;
+      folderRow.classList.add("dragging");
+      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.setData("text/plain", `folder:${dragFolderId}`);
+    }
   });
 
   el.tabsScroll.addEventListener("dragend", (ev) => {
     const row = ev.target.closest(".tab-item[data-tab-id]");
+    const folderRow = ev.target.closest(".folder-row[data-folder-id]");
     dragTabId = null;
+    dragFolderId = null;
     if (row) row.classList.remove("dragging");
+    if (folderRow) folderRow.classList.remove("dragging");
     clearDragIndicators();
   });
 
   el.tabsScroll.addEventListener("dragover", (ev) => {
+    if (dragFolderId) {
+      const folderRow = ev.target.closest(".folder-row[data-folder-id]");
+      if (folderRow && canNestFolder(dragFolderId, folderRow.dataset.folderId)) {
+        ev.preventDefault();
+        folderRow.classList.add("drag-over");
+        return;
+      }
+      const dropzone = ev.target.closest(".regular-dropzone");
+      if (dropzone) {
+        const dragged = (state?.folders || []).find((f) => f.id === dragFolderId);
+        if (dragged?.parent) {
+          ev.preventDefault();
+          dropzone.classList.add("drag-over");
+        }
+      }
+      return;
+    }
     if (!dragTabId) return;
     const row = ev.target.closest(".tab-item[data-tab-id]");
     if (row) {
@@ -1823,7 +2032,37 @@ function wireSidebarDelegation() {
 
   el.tabsScroll.addEventListener("drop", (ev) => {
     if (!state) return;
-    const fromId = dragTabId || ev.dataTransfer.getData("text/plain");
+    const rawTransfer = ev.dataTransfer ? ev.dataTransfer.getData("text/plain") : "";
+    const fromFolderId = dragFolderId || (rawTransfer.startsWith("folder:") ? rawTransfer.slice(7) : null);
+    if (fromFolderId) {
+      const folderRow = ev.target.closest(".folder-row[data-folder-id]");
+      if (folderRow) {
+        ev.preventDefault();
+        folderRow.classList.remove("drag-over");
+        const targetId = folderRow.dataset.folderId;
+        if (canNestFolder(fromFolderId, targetId)) {
+          send({ cmd: "folder.update", id: fromFolderId, parent: targetId });
+          const targetFolder = (state.folders || []).find((f) => f.id === targetId);
+          if (targetFolder?.collapsed) {
+            send({ cmd: "folder.update", id: targetId, collapsed: false });
+          }
+        }
+        return;
+      }
+      const dropzone = ev.target.closest(".regular-dropzone");
+      if (dropzone) {
+        ev.preventDefault();
+        dropzone.classList.remove("drag-over");
+        const dragged = (state.folders || []).find((f) => f.id === fromFolderId);
+        if (dragged?.parent) {
+          send({ cmd: "folder.update", id: fromFolderId, parent: null });
+        }
+      }
+      return;
+    }
+
+    const fromId = dragTabId || rawTransfer;
+    const fromTab = fromId ? tabById.get(fromId) : null;
     const wsTabs = workspaceTabs(state.activeWorkspace);
 
     const row = ev.target.closest(".tab-item[data-tab-id]");
@@ -1837,11 +2076,14 @@ function wireSidebarDelegation() {
       const targetIdx = wsTabs.findIndex((t) => t.id === targetTab.id);
       if (targetIdx < 0) return;
       const nextIdx = before ? targetIdx : targetIdx + 1;
+      if (fromTab && Boolean(fromTab.pinned) !== Boolean(targetTab.pinned)) {
+        send({ cmd: "tab.pin", id: fromId, pinned: Boolean(targetTab.pinned) });
+      }
       send({
         cmd: "tab.move",
         id: fromId,
         index: nextIdx,
-        folder: targetTab.folder || null
+        folder: targetTab.pinned ? null : (targetTab.folder || null)
       });
       return;
     }
@@ -1851,6 +2093,9 @@ function wireSidebarDelegation() {
       ev.preventDefault();
       folderRow.classList.remove("drag-over");
       if (!fromId) return;
+      if (fromTab?.pinned) {
+        send({ cmd: "tab.pin", id: fromId, pinned: false });
+      }
       send({ cmd: "tab.move", id: fromId, index: wsTabs.length, folder: folderRow.dataset.folderId });
       return;
     }
@@ -1860,6 +2105,9 @@ function wireSidebarDelegation() {
       ev.preventDefault();
       dropzone.classList.remove("drag-over");
       if (!fromId) return;
+      if (fromTab?.pinned) {
+        send({ cmd: "tab.pin", id: fromId, pinned: false });
+      }
       send({ cmd: "tab.move", id: fromId, index: wsTabs.length, folder: null });
     }
   });
@@ -2078,6 +2326,14 @@ function wireEvents() {
         peekHideTimer = 0;
         return;
       }
+      if (el.hotzone.matches(":hover") || el.sidebar.matches(":hover")) {
+        peekHideTimer = 0;
+        return;
+      }
+      if (el.sidebar.querySelector(":focus-visible")) {
+        peekHideTimer = 0;
+        return;
+      }
       if (document.body.classList.contains("sidebar-peek")) {
         if (!document.body.classList.contains("battery-saver") && !reducedMotionQuery.matches) {
           el.sidebar.style.willChange = "transform, opacity";
@@ -2089,8 +2345,28 @@ function wireEvents() {
   };
 
   el.hotzone.addEventListener("pointerenter", showPeek);
+  el.hotzone.addEventListener("pointerleave", scheduleHidePeek);
   el.sidebar.addEventListener("pointerenter", showPeek);
   el.sidebar.addEventListener("pointerleave", scheduleHidePeek);
+  el.sidebar.addEventListener("focusin", showPeek);
+  el.sidebar.addEventListener("focusout", (ev) => {
+    if (!el.sidebar.contains(ev.relatedTarget)) {
+      scheduleHidePeek();
+    }
+  });
+  el.content.addEventListener("pointerdown", () => {
+    if (!state?.compact || !document.body.classList.contains("sidebar-peek")) return;
+    if (el.sidebar.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    scheduleHidePeek();
+  });
+  el.content.addEventListener("pointerenter", () => {
+    if (!state?.compact || !document.body.classList.contains("sidebar-peek")) return;
+    if (!el.sidebar.contains(document.activeElement)) {
+      scheduleHidePeek();
+    }
+  });
 
   el.sidebarResizer.addEventListener("pointerdown", (ev) => {
     if (state?.compact) return;
@@ -2122,6 +2398,11 @@ function wireEvents() {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (ev.shiftKey && !ev.ctrlKey && !ev.altKey) {
+        ev.preventDefault();
+        send({ cmd: "tab.new", url: "inertial://taskmanager" });
+        return;
+      }
       if (isOverlayOpen()) {
         ev.preventDefault();
         closeOverlay();
@@ -2132,12 +2413,34 @@ function wireEvents() {
         send({ cmd: "glance.close" });
         return;
       }
-      closeMenu(false);
+      const menuRoot = document.getElementById("menu-root");
+      if (menuRoot && !menuRoot.hidden) {
+        closeMenu(false);
+        return;
+      }
+      if (state?.compact && document.body.classList.contains("sidebar-peek")) {
+        if (el.sidebar.contains(document.activeElement)) {
+          document.activeElement.blur();
+        }
+        document.body.classList.remove("sidebar-peek");
+      }
       return;
     }
 
     if (!ev.ctrlKey) return;
     const key = ev.key.toLowerCase();
+
+    if (!ev.altKey && ev.key === "Tab") {
+      const tabs = workspaceTabs(state?.activeWorkspace);
+      if (tabs.length) {
+        ev.preventDefault();
+        const curIdx = Math.max(0, tabs.findIndex((t) => t.id === state.activeTab));
+        const delta = ev.shiftKey ? -1 : 1;
+        const next = tabs[(curIdx + delta + tabs.length) % tabs.length];
+        if (next) send({ cmd: "tab.activate", id: next.id });
+      }
+      return;
+    }
 
     if (ev.altKey && key === "c") {
       ev.preventDefault();
@@ -2150,10 +2453,16 @@ function wireEvents() {
       const tab = activeTabObj();
       const initial = tab?.url && tab.url !== "https://start.inertial.local" ? tab.url : "";
       openPalette(state, initial, { mode: "navigate" });
+    } else if (!ev.altKey && ev.shiftKey && key === "t") {
+      ev.preventDefault();
+      send({ cmd: "tab.reopen" });
     } else if (!ev.altKey && !ev.shiftKey && key === "t") {
       ev.preventDefault();
       if (state) openPalette(state, "", { mode: "newtab" });
     } else if (!ev.altKey && !ev.shiftKey && key === "w") {
+      const tag = document.activeElement?.tagName;
+      const inEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(document.activeElement?.isContentEditable);
+      if (isOverlayOpen() || inEditable) return;
       ev.preventDefault();
       if (state?.activeTab) send({ cmd: "tab.close", id: state.activeTab });
     } else if (!ev.altKey && !ev.shiftKey && ev.key === "]") {
@@ -2189,7 +2498,8 @@ function boot() {
       applyMods(mods);
     });
     window.inertial.on("power", (power) => {
-      document.body.classList.toggle("battery-saver", Boolean(power?.batterySaver));
+      lastPower = power || lastPower;
+      syncBatterySaverClass();
     });
   }
 

@@ -4,6 +4,7 @@
 
 :root {
   --accent: #6d8cff;
+  --accent-fg: #0b0e14;
   --ws-gradient: linear-gradient(145deg, #171b2e, #1f2544, #2a1f3d);
   --grain: 0.22;
   --sidebar-width: 256px;
@@ -189,6 +190,10 @@ select:focus-visible,
 
 body.compact #compact-hotzone {
   display: block;
+}
+
+body.compact.sidebar-peek #compact-hotzone {
+  width: 10px;
 }
 
 #shell {
@@ -533,6 +538,10 @@ body.compact .sidebar-resizer {
 .folder-row.drag-over {
   background: var(--accent-soft);
   box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.folder-row.dragging {
+  opacity: 0.45;
 }
 
 .folder-chevron {
@@ -957,19 +966,28 @@ body.compact .sidebar-resizer {
   overflow: hidden;
 }
 
-.split-pane-bar {
+.split-pane-header {
   height: 28px;
   display: flex;
   align-items: center;
-  gap: var(--gap-sm);
-  padding: 0 10px;
   background: var(--toolbar-bg);
   border-bottom: 1px solid var(--border);
   backdrop-filter: blur(14px);
 }
 
-.split-pane.active .split-pane-bar {
+.split-pane.active .split-pane-header {
   box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.split-pane-bar {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--gap-sm);
+  padding: 0 10px;
+  overflow: hidden;
 }
 
 .split-pane-title {
@@ -1084,10 +1102,8 @@ body.compact .sidebar-resizer {
 }
 
 .split-close-btn {
-  position: absolute;
-  top: 3px;
-  right: 8px;
-  z-index: 8;
+  flex-shrink: 0;
+  margin-right: 6px;
   height: 22px;
   padding: 0 9px;
   display: inline-flex;
@@ -1655,6 +1671,12 @@ body.compact .sidebar-resizer {
   color: var(--muted);
 }
 
+.form-error {
+  font-size: var(--font-size-xs);
+  color: var(--danger);
+  margin-top: 2px;
+}
+
 .icon-picker-grid {
   display: grid;
   grid-template-columns: repeat(9, minmax(0, 1fr));
@@ -1752,7 +1774,8 @@ body.compact .sidebar-resizer {
 
 .btn-primary {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--accent-fg, #0b0e14);
+  font-weight: 600;
 }
 
 .btn-primary:hover {

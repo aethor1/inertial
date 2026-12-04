@@ -15,6 +15,10 @@ function normalizeList(data) {
 }
 
 function render(items) {
+  const active = document.activeElement;
+  const focusedId = active && listEl.contains(active) ? active.dataset.extId || null : null;
+  const focusedAction = focusedId ? active.dataset.extAction || null : null;
+
   extensions = normalizeList(items);
   countEl.textContent = `${extensions.length} installed`;
   listEl.textContent = "";
@@ -27,6 +31,8 @@ function render(items) {
 
   emptyEl.hidden = true;
   listEl.hidden = false;
+
+  let refocusEl = null;
 
   for (const ext of extensions) {
     if (!ext || !ext.id) continue;
@@ -73,6 +79,8 @@ function render(items) {
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
     toggleBtn.className = enabled ? "switch on" : "switch";
+    toggleBtn.dataset.extId = ext.id;
+    toggleBtn.dataset.extAction = "toggle";
     toggleBtn.setAttribute("role", "switch");
     toggleBtn.setAttribute("aria-checked", String(enabled));
     toggleBtn.setAttribute("aria-label", `${enabled ? "Disable" : "Enable"} ${ext.name || ext.id}`);
@@ -91,16 +99,27 @@ function render(items) {
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
     removeBtn.className = "btn btn-danger";
+    removeBtn.dataset.extId = ext.id;
+    removeBtn.dataset.extAction = "remove";
     removeBtn.textContent = "Remove";
     removeBtn.addEventListener("click", () => {
       inertial.send({ cmd: "extensions.remove", id: ext.id });
     });
+
+    if (focusedId && ext.id === focusedId) {
+      if (focusedAction === "toggle") refocusEl = toggleBtn;
+      else if (focusedAction === "remove") refocusEl = removeBtn;
+    }
 
     controls.appendChild(toggleBtn);
     controls.appendChild(removeBtn);
     row.appendChild(controls);
 
     listEl.appendChild(row);
+  }
+
+  if (refocusEl) {
+    refocusEl.focus({ preventScroll: true });
   }
 }
 
