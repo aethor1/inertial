@@ -11,6 +11,12 @@ mod windows;
 pub use self::windows::{
     set_process_sleeping, window_covered, IdleSystem, Sampler, VisibilityWatcher,
 };
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use self::macos::{
+    set_process_sleeping, window_covered, IdleSystem, Sampler, VisibilityWatcher,
+};
 
 pub fn sleeping_pids(model: &Model, pids: &HashMap<String, u32>) -> HashSet<u32> {
     let mut asleep = HashMap::new();

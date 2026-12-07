@@ -21,13 +21,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "macos")]
+use self::macos as host;
+#[cfg(windows)]
+use self::windows as host;
+
+const PRIMARY: u32 = if cfg!(target_os = "macos") { 128 } else { 4 };
 
 thread_local! { static CORE: RefCell<Option<Core>> = const { RefCell::new(None) }; }
 static ROUTER: OnceLock<Arc<BrowserSideRouter>> = OnceLock::new();
 static STOPPED: AtomicBool = AtomicBool::new(false);
-static VISIBILITY_PENDING: AtomicBool = AtomicBool::new(false);
 static NET: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Default::default);
 
 #[cfg(not(test))]
@@ -1105,23 +1112,7 @@ impl Core {
             EnsureAction::Ready | EnsureAction::Defer => Ok(()),
             EnsureAction::Create(generation) => {
                 let mut client = BrowserClient::new(id.to_owned(), generation);
-                let info = windows::hidden_child(
-                    WindowInfo {
-                        runtime_style: RuntimeStyle::CHROME,
-                        ..Default::default()
-                    },
-                    window,
-                    &self.rect,
-                );
-                if browser_host_create_browser(
-                    Some(&info),
-                    Some(&mut client),
-                    Some(&CefString::from(url)),
-                    Some(&BrowserSettings::default()),
-                    None,
-                    None,
-                ) == 0
-                {
+                if !host::create(window, &mut client, url, &self.rect) {
                     self.lifecycle.abort_create(id, generation);
                     return Err("create Chrome browser failed".into());
                 }
@@ -1280,7 +1271,7 @@ impl Core {
                 self.overlay_open,
                 glance_open,
             );
-            windows::position(entry, bounds.as_ref(), scale);
+            host::position(entry, bounds.as_ref(), scale);
         }
         if glance_open {
             self.ensure("glance")?;
@@ -1295,7 +1286,7 @@ impl Core {
                     self.overlay_open,
                     true,
                 );
-                windows::position(entry, bounds.as_ref(), scale);
+                host::position(entry, bounds.as_ref(), scale);
             }
         } else {
             self.close_content("glance");
@@ -1348,7 +1339,7 @@ impl Core {
         let covered = self
             .window
             .as_ref()
-            .is_some_and(|window| resources::window_covered(window.window_handle().0.cast()));
+            .is_some_and(|window| resources::window_covered(platform::native(window)));
         if covered != self.window_covered {
             self.window_covered = covered;
             self.sleep_tick.changed(Instant::now());
@@ -1434,7 +1425,7 @@ impl Core {
                         view.set_visible(!hidden as i32);
                     }
                 } else {
-                    windows::show_child(&host, native_visible);
+                    host::show_child(&host, native_visible);
                 }
                 host.was_hidden(hidden as i32);
                 self.view_hidden.insert(id, (hidden, native_visible));
@@ -2092,7 +2083,7 @@ impl Core {
             .as_ref()
             .ok_or_else(|| "window not ready".to_string())
             .and_then(|window| {
-                platform::PowerNotifications::start(window.window_handle().0.cast(), || {
+                platform::PowerNotifications::start(platform::native(window), || {
                     later(0, |core| core.refresh_power())
                 })
             }) {
@@ -2110,7 +2101,7 @@ impl Core {
             eprintln!("agent pipe: {error}");
         }
         self.schedule_sleep();
-        match resources::VisibilityWatcher::start(Some(windows::visibility_event)) {
+        match host::visibility_watcher() {
             Ok(watcher) => self.visibility_watcher = Some(watcher),
             Err(error) => eprintln!("visibility notifications: {error}"),
         }
@@ -2245,7 +2236,7 @@ impl Core {
             let _ = self.command(&json!({"cmd": "tab.new", "url": url}));
         }
         if let Some(window) = &self.window {
-            platform::bring_to_front(window.window_handle().0.cast());
+            platform::bring_to_front(platform::native(window));
             window.activate();
         }
     }
@@ -2664,7 +2655,7 @@ impl Core {
         }
     }
     fn shortcut(&mut self, key: i32, modifiers: u32) {
-        let ctrl = modifiers & 4 != 0;
+        let ctrl = modifiers & PRIMARY != 0;
         let shift = modifiers & 2 != 0;
         let alt = modifiers & 8 != 0;
         let active = self.model.state.active_tab.clone().unwrap_or_default();
@@ -2709,7 +2700,7 @@ impl Core {
                 let index = tabs.iter().position(|t| t == &active).unwrap_or(0);
                 json!({"cmd":"split.open","tabIds":[active,tabs[(index + 1) % tabs.len()]],"layout":"row"})
             }
-            9 if ctrl => {
+            9 if modifiers & 4 != 0 => {
                 let tabs: Vec<_> = self
                     .model
                     .state
@@ -3084,7 +3075,7 @@ fn resolve_glance_bounds(
 }
 
 fn close_child(browser: &Browser) {
-    windows::detach_child(browser);
+    host::detach_child(browser);
     if let Some(host) = browser.host() {
         host.close_browser(1);
     }
@@ -3200,7 +3191,7 @@ wrap_app! {
             }
         }
         fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
-            if let Some(registrar) = registrar { registrar.add_custom_scheme(Some(&CefString::from("inertial")), SchemeOptions::STANDARD.get_raw() | SchemeOptions::DISPLAY_ISOLATED.get_raw() | SchemeOptions::SECURE.get_raw() | SchemeOptions::CORS_ENABLED.get_raw() | SchemeOptions::FETCH_ENABLED.get_raw()); }
+            if let Some(registrar) = registrar { #[allow(clippy::unnecessary_cast)] let options = (SchemeOptions::STANDARD.get_raw() | SchemeOptions::DISPLAY_ISOLATED.get_raw() | SchemeOptions::SECURE.get_raw() | SchemeOptions::CORS_ENABLED.get_raw() | SchemeOptions::FETCH_ENABLED.get_raw()) as i32; registrar.add_custom_scheme(Some(&CefString::from("inertial")), options); }
         }
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> { Some(BrowserProcess::new()) }
         fn render_process_handler(&self) -> Option<RenderProcessHandler> { Some(self.renderer.clone()) }
@@ -3279,6 +3270,7 @@ wrap_window_delegate! {
     struct MainWindow { ui: BrowserView }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size { Size { width: 1280, height: 820 } }
+        fn on_layout_changed(&self, _view: Option<&mut View>, _bounds: Option<&Rect>) { host::relayout(); }
     }
     impl PanelDelegate {}
     impl WindowDelegate {
@@ -3489,7 +3481,7 @@ wrap_life_span_handler! {
         fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
             if self.id != "ui" && self.id != "external" {
                 if let Some(browser) = browser.as_deref() {
-                    windows::detach_child(browser);
+                    host::detach_child(browser);
                     let identifier = browser.identifier();
                     let id = self.id.clone();
                     let advance = CORE.with(|cell| {
@@ -3527,7 +3519,7 @@ wrap_life_span_handler! {
                     }
                 }
             }
-            0
+            if self.id != "ui" && self.id != "external" { host::DO_CLOSE } else { 0 }
         }
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             router().on_before_close(browser.as_deref().cloned());
@@ -3617,11 +3609,14 @@ wrap_life_span_handler! {
                 let Some(core) = slot.as_mut().filter(|core| !core.closing) else { return 1; };
                 let (Some(browser), Some(window), Some(client), Some(parent)) = (browser, window, client, core.window.as_ref()) else { return 1; };
                 if !core.current_browser(&self.id, Some(browser.identifier())) { return 1; }
-                let info = windows::hidden_child(window.clone(), parent, &core.rect);
                 let foreground = disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
                 let opener = if self.id == "glance" { core.model.state.active_tab.as_deref().unwrap_or(&self.id) } else { &self.id };
                 let opener = opener.to_owned();
                 let Ok(id) = core.model.new_child_tab(&opener, &url, foreground) else { return 1; };
+                let Some(info) = host::popup_info(window, parent, &core.rect) else {
+                    later(0, |core| { let _ = core.sync(); core.changed(); });
+                    return 1;
+                };
                 let EnsureAction::Create(generation) = core.lifecycle.begin_ensure(&id, &url) else { return 1; };
                 *window = info;
                 *client = Some(BrowserClient::new(id.clone(), generation));
@@ -3854,11 +3849,11 @@ wrap_focus_handler! {
 wrap_keyboard_handler! {
     struct Keyboard { id: String }
     impl KeyboardHandler {
-        fn on_pre_key_event(&self, browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os: Option<&mut cef::sys::MSG>, shortcut: Option<&mut i32>) -> i32 {
+        fn on_pre_key_event(&self, browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os: host::OsEvent<'_>, shortcut: Option<&mut i32>) -> i32 {
             let Some(event) = event else { return 0; };
             if event.type_ != KeyEventType::RAWKEYDOWN && event.type_ != KeyEventType::KEYDOWN { return 0; }
             let key = event.windows_key_code; let modifiers = event.modifiers;
-            let handled = (modifiers & 4 != 0 && matches!(key, 9 | 49..=57 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 12 == 12 && matches!(key, 67 | 83)) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
+            let handled = (modifiers & PRIMARY != 0 && matches!(key, 49..=57 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 4 != 0 && key == 9) || (modifiers & (PRIMARY | 8) == PRIMARY | 8 && matches!(key, 67 | 83)) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
             if !handled { return 0; }
             if let Some(shortcut) = shortcut { *shortcut = 1; }
             let id = self.id.clone();
@@ -3943,7 +3938,17 @@ wrap_request_handler! {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn quit() {
+    later(0, |core| match core.window.clone() {
+        Some(window) => window.close(),
+        None => quit_message_loop(),
+    });
+}
+
 pub fn run() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let _library = platform::load_cef()?;
     let entry_ms = platform::process_age_ms();
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = cef::args::Args::new();
@@ -3958,6 +3963,8 @@ pub fn run() -> Result<(), String> {
     if exit >= 0 {
         std::process::exit(exit);
     }
+    #[cfg(target_os = "macos")]
+    platform::setup_app(quit)?;
     let browser_ms = platform::process_age_ms();
     let launch_urls = launch::launch_urls();
     let Some(_instance) = platform::SingleInstance::acquire()? else {

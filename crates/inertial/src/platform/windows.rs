@@ -1,4 +1,5 @@
 use super::data_dir;
+use cef::ImplWindow;
 use serde_json::{json, Value};
 use std::{
     env,
@@ -42,6 +43,12 @@ use windows_sys::Win32::{
         },
     },
 };
+
+pub type NativeWindow = HWND;
+
+pub fn native(window: &cef::Window) -> NativeWindow {
+    window.window_handle().0.cast()
+}
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(Some(0)).collect()

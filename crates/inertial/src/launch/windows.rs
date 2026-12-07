@@ -33,11 +33,23 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::AllowSetForegroundWindow,
 };
 
-use super::{normalize_url, MAX_URLS_PER_MESSAGE};
+use super::normalize_url;
 
 const MAX_PAYLOAD_BYTES: usize = 65_536;
+const MAX_URLS_PER_MESSAGE: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub fn command_line() -> String {
+    unsafe {
+        let ptr = windows_sys::Win32::System::Environment::GetCommandLineW();
+        let mut len = 0;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
 
 pub fn default_pipe_path() -> Result<String, String> {
     let sid = inertial_cli::current_user_sid().map_err(|e| e.to_string())?;

@@ -144,10 +144,12 @@ pub fn data_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("INERTIAL_HOME").filter(|home| !home.is_empty()) {
         return PathBuf::from(home);
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Inertial")
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support"));
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    base.unwrap_or_else(std::env::temp_dir).join("Inertial")
 }
 
 pub fn profile_key(data: &Path) -> io::Result<String> {

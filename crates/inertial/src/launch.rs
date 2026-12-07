@@ -4,6 +4,10 @@ use std::{ffi::OsStr, fs, path::Path};
 mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use self::macos::*;
 
 pub fn parse_args<I, S>(args: I) -> Vec<String>
 where
@@ -24,14 +28,7 @@ pub fn single_argument(command_line: &str) -> Option<&str> {
 }
 
 pub fn launch_urls() -> Vec<String> {
-    let raw = unsafe {
-        let ptr = windows_sys::Win32::System::Environment::GetCommandLineW();
-        let mut len = 0;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-    };
+    let raw = command_line();
     match single_argument(&raw) {
         Some(arg) => normalize_arg(OsStr::new(arg)).into_iter().collect(),
         None => parse_args(std::env::args_os().skip(1)),
@@ -62,8 +59,6 @@ pub fn normalize_arg(arg: &OsStr) -> Option<String> {
         .ok()?;
     path_to_file_url(&absolute)
 }
-
-const MAX_URLS_PER_MESSAGE: usize = 16;
 
 pub fn normalize_url(input: &str) -> Option<String> {
     let trimmed = input.trim();

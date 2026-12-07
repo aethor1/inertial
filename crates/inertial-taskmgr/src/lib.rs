@@ -40,6 +40,10 @@ pub fn kind_of(cmdline: &str) -> &'static str {
 mod windows;
 #[cfg(windows)]
 pub use self::windows::Sampler;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use self::macos::Sampler;
 
 #[cfg(test)]
 mod tests {

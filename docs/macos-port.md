@@ -18,7 +18,7 @@ Checked with `cargo check` on macOS (Apple silicon), CEF 158 / cef-rs `158.0.0+1
 | `ui/` | portable | Cmd labels, traffic-light inset, platform class |
 | `scripts/`, `bench/`, `tests/e2e.ps1`, `installer/` | Win32 PowerShell / Inno | new shell scripts, `.app`/DMG packaging |
 
-cef-rs already has the macOS pieces we need: `cef::library_loader::LibraryLoader` (loads `Chromium Embedded Framework.framework` before any CEF call), `cef::application_mac` (`CefAppProtocol` for the `NSApplication` subclass), Views `BrowserView`s for tabs (see M0; `set_as_child` exists but is unusable for tabs on mac), and `cef::build_util::mac::bundle` (the `bundle-cef-app` tool) which lays out the `.app` with the five helper apps (`Helper`, `Helper (GPU)`, `Helper (Renderer)`, `Helper (Plugin)`, `Helper (Alerts)`).
+cef-rs already has the macOS pieces we need: `cef::library_loader::LibraryLoader` (loads `Chromium Embedded Framework.framework` before any CEF call), `cef::application_mac` (`CefAppProtocol` for the `NSApplication` subclass), Views `BrowserView`s for tabs (see M0; `set_as_child` exists but is unusable for tabs on mac), and `cef::build_util::mac::bundle` (the `bundle-cef-app` tool) which lays out the `.app` with the five helper apps (`Helper`, `Helper (GPU)`, `Helper (Renderer)`, `Helper (Plugin)`, `Helper (Alerts)`). CEF 158 also launches helpers from `Helper (Aperitif)`, `(Aperitif Alerts)`, `(Aperitif GPU)` and `(Aperitif Renderer)` variants (Chromium feature `kAperitifHelpers`) that cef-rs's bundler does not create; a missing one makes every child launch fail with error 1003. `scripts/package-mac.sh` creates all nine.
 
 ## Windows-only surface, by file
 
