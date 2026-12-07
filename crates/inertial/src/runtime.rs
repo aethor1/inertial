@@ -20,10 +20,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SetParent, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WS_EX_NOACTIVATE, WS_VISIBLE,
-};
+
+#[cfg(windows)]
+mod windows;
 
 thread_local! { static CORE: RefCell<Option<Core>> = const { RefCell::new(None) }; }
 static ROUTER: OnceLock<Arc<BrowserSideRouter>> = OnceLock::new();
@@ -98,43 +97,6 @@ fn later(delay: i64, job: impl FnOnce(&mut Core) + Send + 'static) {
         } else {
             post_delayed_task(ThreadId::UI, Some(&mut task), delay);
         }
-    }
-}
-
-unsafe extern "system" fn visibility_event(
-    _hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
-    event: u32,
-    window: windows_sys::Win32::Foundation::HWND,
-    object: i32,
-    _child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    if !matches!(
-        event,
-        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
-    ) && (object != OBJID_WINDOW
-        || window.is_null()
-        || !matches!(
-            event,
-            EVENT_OBJECT_DESTROY
-                | EVENT_OBJECT_SHOW
-                | EVENT_OBJECT_HIDE
-                | EVENT_OBJECT_REORDER
-                | EVENT_OBJECT_LOCATIONCHANGE
-                | EVENT_OBJECT_CLOAKED
-                | EVENT_OBJECT_UNCLOAKED
-        )
-        || (event != EVENT_OBJECT_DESTROY && GetAncestor(window, GA_ROOT) != window))
-    {
-        return;
-    }
-    if !VISIBILITY_PENDING.swap(true, Ordering::AcqRel) {
-        later(100, |core| {
-            VISIBILITY_PENDING.store(false, Ordering::Release);
-            core.update_window_visibility();
-        });
     }
 }
 
@@ -1143,13 +1105,14 @@ impl Core {
             EnsureAction::Ready | EnsureAction::Defer => Ok(()),
             EnsureAction::Create(generation) => {
                 let mut client = BrowserClient::new(id.to_owned(), generation);
-                let mut info = WindowInfo {
-                    runtime_style: RuntimeStyle::CHROME,
-                    ..Default::default()
-                }
-                .set_as_child(window.window_handle(), &self.rect);
-                info.style &= !WS_VISIBLE;
-                info.ex_style |= WS_EX_NOACTIVATE;
+                let info = windows::hidden_child(
+                    WindowInfo {
+                        runtime_style: RuntimeStyle::CHROME,
+                        ..Default::default()
+                    },
+                    window,
+                    &self.rect,
+                );
                 if browser_host_create_browser(
                     Some(&info),
                     Some(&mut client),
@@ -1317,7 +1280,7 @@ impl Core {
                 self.overlay_open,
                 glance_open,
             );
-            position(entry, bounds.as_ref(), scale);
+            windows::position(entry, bounds.as_ref(), scale);
         }
         if glance_open {
             self.ensure("glance")?;
@@ -1332,7 +1295,7 @@ impl Core {
                     self.overlay_open,
                     true,
                 );
-                position(entry, bounds.as_ref(), scale);
+                windows::position(entry, bounds.as_ref(), scale);
             }
         } else {
             self.close_content("glance");
@@ -1471,16 +1434,7 @@ impl Core {
                         view.set_visible(!hidden as i32);
                     }
                 } else {
-                    unsafe {
-                        ShowWindow(
-                            host.window_handle().0.cast(),
-                            if native_visible {
-                                SW_SHOWNOACTIVATE
-                            } else {
-                                SW_HIDE
-                            },
-                        );
-                    }
+                    windows::show_child(&host, native_visible);
                 }
                 host.was_hidden(hidden as i32);
                 self.view_hidden.insert(id, (hidden, native_visible));
@@ -2156,7 +2110,7 @@ impl Core {
             eprintln!("agent pipe: {error}");
         }
         self.schedule_sleep();
-        match resources::VisibilityWatcher::start(Some(visibility_event)) {
+        match resources::VisibilityWatcher::start(Some(windows::visibility_event)) {
             Ok(watcher) => self.visibility_watcher = Some(watcher),
             Err(error) => eprintln!("visibility notifications: {error}"),
         }
@@ -3129,38 +3083,8 @@ fn resolve_glance_bounds(
     })
 }
 
-fn position(entry: &Content, bounds: Option<&Rect>, scale: f32) {
-    if let Some(host) = entry.browser.host() {
-        unsafe {
-            let window = host.window_handle().0.cast();
-            if let Some(rect) = bounds {
-                SetWindowPos(
-                    window,
-                    HWND_TOP,
-                    (rect.x as f32 * scale).round() as i32,
-                    (rect.y as f32 * scale).round() as i32,
-                    (rect.width.max(1) as f32 * scale).round() as i32,
-                    (rect.height.max(1) as f32 * scale).round() as i32,
-                    SWP_NOACTIVATE,
-                );
-            }
-        }
-    }
-}
-
-fn detach_child(browser: &Browser) {
-    if let Some(host) = browser.host() {
-        // shortcut: CEF forwards native child close to the root HWND, remove detachment when child close is fixed upstream
-        unsafe {
-            let window = host.window_handle().0.cast();
-            ShowWindow(window, SW_HIDE);
-            SetParent(window, std::ptr::null_mut());
-        }
-    }
-}
-
 fn close_child(browser: &Browser) {
-    detach_child(browser);
+    windows::detach_child(browser);
     if let Some(host) = browser.host() {
         host.close_browser(1);
     }
@@ -3565,7 +3489,7 @@ wrap_life_span_handler! {
         fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
             if self.id != "ui" && self.id != "external" {
                 if let Some(browser) = browser.as_deref() {
-                    detach_child(browser);
+                    windows::detach_child(browser);
                     let identifier = browser.identifier();
                     let id = self.id.clone();
                     let advance = CORE.with(|cell| {
@@ -3693,9 +3617,7 @@ wrap_life_span_handler! {
                 let Some(core) = slot.as_mut().filter(|core| !core.closing) else { return 1; };
                 let (Some(browser), Some(window), Some(client), Some(parent)) = (browser, window, client, core.window.as_ref()) else { return 1; };
                 if !core.current_browser(&self.id, Some(browser.identifier())) { return 1; }
-                let mut info = window.clone().set_as_child(parent.window_handle(), &core.rect);
-                info.style &= !WS_VISIBLE;
-                info.ex_style |= WS_EX_NOACTIVATE;
+                let info = windows::hidden_child(window.clone(), parent, &core.rect);
                 let foreground = disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
                 let opener = if self.id == "glance" { core.model.state.active_tab.as_deref().unwrap_or(&self.id) } else { &self.id };
                 let opener = opener.to_owned();
