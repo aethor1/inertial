@@ -47,6 +47,8 @@ pub struct Essential {
     pub favicon: String,
 }
 
+pub type Bookmark = Essential;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Folder {
     pub id: String,
@@ -112,6 +114,8 @@ pub struct State {
     #[serde(serialize_with = "visible_workspaces")]
     pub workspaces: Vec<Workspace>,
     pub essentials: Vec<Essential>,
+    #[serde(default)]
+    pub bookmarks: Vec<Bookmark>,
     pub folders: Vec<Folder>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<String>,
@@ -262,6 +266,7 @@ impl Default for Model {
                     theme: Theme::default(),
                 }],
                 essentials: vec![],
+                bookmarks: vec![],
                 folders: vec![],
                 tabs: vec![],
                 active_tab: None,
@@ -638,6 +643,29 @@ impl Model {
         self.activate(&id)
     }
 
+    fn open_url(&mut self, url: String) -> Result<(), String> {
+        let existing = self
+            .state
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.url == url
+                    && !self.agent_owned.contains(&tab.id)
+                    && tab.workspace != AGENTS
+                    && self.state.workspaces.iter().any(|w| w.id == tab.workspace)
+            })
+            .max_by_key(|tab| tab.workspace == self.state.active_workspace)
+            .map(|tab| tab.id.clone());
+        let id = existing.unwrap_or_else(|| {
+            let workspace = self.state.active_workspace.clone();
+            let id = self.new_tab(&url, &workspace, false);
+            self.tab_mut(&id).unwrap().sleep = SleepState::Live;
+            id
+        });
+        self.activate(&id)?;
+        Ok(())
+    }
+
     pub fn command(&mut self, request: &Value) -> Result<(), String> {
         match string(request, "cmd")? {
             "tab.new" => {
@@ -678,25 +706,36 @@ impl Model {
                     .ok_or("unknown essential")?
                     .url
                     .clone();
-                let existing = self
+                self.open_url(url)?;
+            }
+            "bookmark.open" => {
+                let url = self
                     .state
-                    .tabs
+                    .bookmarks
                     .iter()
-                    .filter(|tab| {
-                        tab.url == url
-                            && !self.agent_owned.contains(&tab.id)
-                            && tab.workspace != AGENTS
-                            && self.state.workspaces.iter().any(|w| w.id == tab.workspace)
-                    })
-                    .max_by_key(|tab| tab.workspace == self.state.active_workspace)
-                    .map(|tab| tab.id.clone());
-                let id = existing.unwrap_or_else(|| {
-                    let workspace = self.state.active_workspace.clone();
-                    let id = self.new_tab(&url, &workspace, false);
-                    self.tab_mut(&id).unwrap().sleep = SleepState::Live;
-                    id
-                });
-                self.activate(&id)?;
+                    .find(|bookmark| Some(bookmark.id.as_str()) == request["id"].as_str())
+                    .ok_or("unknown bookmark")?
+                    .url
+                    .clone();
+                self.open_url(url)?;
+            }
+            "bookmark.toggle" => {
+                let tab = self.tab(string(request, "tabId")?).ok_or("unknown tab")?;
+                if self.state.bookmarks.iter().any(|b| b.url == tab.url) {
+                    let url = tab.url.clone();
+                    self.state.bookmarks.retain(|b| b.url != url);
+                } else {
+                    self.state.bookmarks.push(Bookmark {
+                        id: id("bookmark"),
+                        url: tab.url.clone(),
+                        title: tab.title.clone(),
+                        favicon: tab.favicon.clone(),
+                    });
+                }
+            }
+            "bookmark.remove" => {
+                let id = string(request, "id")?;
+                self.state.bookmarks.retain(|b| b.id != id);
             }
             "tab.close" => self.close_tab(string(request, "id")?)?,
             "tab.reopen" => self.reopen()?,
@@ -1165,6 +1204,46 @@ mod tests {
         assert!(model.agent_owned.contains(&child));
         assert_eq!(model.tab(&child).unwrap().workspace, AGENTS);
         assert_eq!(model.state.active_tab, active);
+    }
+
+    #[test]
+    fn bookmarks_toggle_open_remove_and_old_sessions_load() {
+        let mut model = Model::default();
+        let tab = model.new_tab("https://example.com/a", "home", false);
+        model
+            .command(&json!({"cmd":"bookmark.toggle","tabId":tab}))
+            .unwrap();
+        model
+            .command(&json!({"cmd":"bookmark.toggle","tabId":tab}))
+            .unwrap();
+        assert!(model.state.bookmarks.is_empty());
+        model
+            .command(&json!({"cmd":"bookmark.toggle","tabId":tab}))
+            .unwrap();
+        assert_eq!(model.state.bookmarks.len(), 1);
+        let bookmark = model.state.bookmarks[0].id.clone();
+        model.command(&json!({"cmd":"tab.close","id":tab})).unwrap();
+        model
+            .command(&json!({"cmd":"bookmark.open","id":bookmark}))
+            .unwrap();
+        let opened = model.state.active_tab.clone().unwrap();
+        assert_eq!(model.tab(&opened).unwrap().url, "https://example.com/a");
+        let count = model.state.tabs.len();
+        model
+            .command(&json!({"cmd":"bookmark.open","id":bookmark}))
+            .unwrap();
+        assert_eq!(model.state.tabs.len(), count);
+        assert!(model
+            .command(&json!({"cmd":"bookmark.open","id":"missing"}))
+            .is_err());
+        model
+            .command(&json!({"cmd":"bookmark.remove","id":bookmark}))
+            .unwrap();
+        assert!(model.state.bookmarks.is_empty());
+        let mut saved = serde_json::to_value(&model.state).unwrap();
+        saved.as_object_mut().unwrap().remove("bookmarks");
+        let loaded: State = serde_json::from_value(saved).unwrap();
+        assert!(loaded.bookmarks.is_empty());
     }
 
     #[test]

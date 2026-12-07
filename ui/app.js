@@ -5,6 +5,7 @@ import {
   closeOverlay,
   initPanels,
   isOverlayOpen,
+  openBookmarks,
   openMods,
   openPalette,
   openPromptDialog,
@@ -93,6 +94,8 @@ const el = {
   btnBack: document.getElementById("btn-back"),
   btnForward: document.getElementById("btn-forward"),
   btnReload: document.getElementById("btn-reload"),
+  btnBookmark: document.getElementById("btn-bookmark"),
+  btnBookmarks: document.getElementById("btn-bookmarks"),
   urlBarBtn: document.getElementById("url-bar-btn"),
   urlBarIcon: document.getElementById("url-bar-icon"),
   urlBarText: document.getElementById("url-bar-text"),
@@ -270,6 +273,15 @@ function applyMods(mods) {
   syncPanelsMods(modsList);
 }
 
+function menuCoversContent(menuRoot, r) {
+  const margin = 8;
+  return [...menuRoot.querySelectorAll(".menu-panel")].some((panel) => {
+    const p = panel.getBoundingClientRect();
+    return p.left - margin < r.x + r.width && p.right + margin > r.x &&
+      p.top - margin < r.y + r.height && p.bottom + margin > r.y;
+  });
+}
+
 function clipRectLeft(r, minX) {
   if (!r || r.width <= 0 || r.height <= 0) return null;
   if (r.x >= minX) return r;
@@ -306,7 +318,7 @@ function flushLayout(force = false) {
   const menuRoot = document.getElementById("menu-root");
   const overlayOpen = Boolean(
     (overlayRoot && !overlayRoot.hidden) ||
-    (menuRoot && !menuRoot.hidden)
+    (menuRoot && !menuRoot.hidden && menuCoversContent(menuRoot, contentRect))
   );
   const splitRects = {};
   if (!el.splitLayer.hidden) {
@@ -487,6 +499,8 @@ function renderStaticIcons() {
   el.btnBack.appendChild(createIcon("back"));
   el.btnForward.appendChild(createIcon("forward"));
   el.btnReload.appendChild(createIcon("reload"));
+  el.btnBookmark.appendChild(createIcon("star"));
+  el.btnBookmarks.appendChild(createIcon("book"));
   el.btnSplit.appendChild(createIcon("splitRow"));
   el.btnCompact.appendChild(createIcon("sidebar"));
 }
@@ -1330,6 +1344,11 @@ function renderToolbar() {
     lastToolbarUrlTitle = urlTitle;
     el.urlBarBtn.title = urlTitle;
   }
+  const bookmarked = hasTab && (state.bookmarks || []).some((b) => b.url === tab.url);
+  el.btnBookmark.disabled = !hasTab;
+  el.btnBookmark.classList.toggle("active", bookmarked);
+  el.btnBookmark.setAttribute("aria-pressed", String(bookmarked));
+  el.btnBookmark.title = `${bookmarked ? "Remove bookmark" : "Bookmark this page"} (${keyLabel("Ctrl+D")})`;
   if (isCompact !== lastToolbarCompact) {
     lastToolbarCompact = isCompact;
     el.btnCompact.classList.toggle("active", isCompact);
@@ -2299,6 +2318,10 @@ function wireEvents() {
 
   el.btnSettings.addEventListener("click", () => openSettings(state));
   el.btnMods.addEventListener("click", () => openMods(modsList));
+  el.btnBookmarks.addEventListener("click", () => openBookmarks());
+  el.btnBookmark.addEventListener("click", () => {
+    if (state?.activeTab) send({ cmd: "bookmark.toggle", tabId: state.activeTab });
+  });
   el.btnTaskmgr.addEventListener("click", () => {
     send({ cmd: "tab.new", url: "inertial://taskmanager" });
   });
@@ -2545,6 +2568,9 @@ function wireEvents() {
     } else if (!ev.altKey && !ev.shiftKey && key === "t") {
       ev.preventDefault();
       if (state) openPalette(state, "", { mode: "newtab" });
+    } else if (!ev.altKey && !ev.shiftKey && key === "d") {
+      ev.preventDefault();
+      if (state?.activeTab) send({ cmd: "bookmark.toggle", tabId: state.activeTab });
     } else if (!ev.altKey && !ev.shiftKey && key === "w") {
       const tag = document.activeElement?.tagName;
       const inEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(document.activeElement?.isContentEditable);

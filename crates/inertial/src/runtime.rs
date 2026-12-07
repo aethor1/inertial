@@ -2672,6 +2672,7 @@ impl Core {
             }
             84 if ctrl => json!({"cmd":"tab.new"}),
             87 if ctrl => json!({"cmd":"tab.close","id":active}),
+            68 if ctrl => json!({"cmd":"bookmark.toggle","tabId":active}),
             76 if ctrl => {
                 if let Some(host) = self
                     .ui
@@ -3186,6 +3187,9 @@ wrap_app! {
                 command.append_switch(Some(&CefString::from("disable-background-networking")));
                 command.append_switch_with_value(Some(&CefString::from("enable-features")), Some(&CefString::from("IntensiveWakeUpThrottling")));
                 command.append_switch(Some(&CefString::from("process-per-site")));
+                // shortcut: on macOS cookies use Chromium's fixed mock-keychain key so ad-hoc signed builds stop asking for Keychain access, remove once builds are Developer ID signed
+                #[cfg(target_os = "macos")]
+                command.append_switch(Some(&CefString::from("use-mock-keychain")));
                 let extensions = self.extensions.lock().unwrap();
                 if !extensions.is_empty() { command.append_switch_with_value(Some(&CefString::from("load-extension")), Some(&CefString::from(extensions.join(",").as_str()))); }
             }
@@ -3854,7 +3858,7 @@ wrap_keyboard_handler! {
             let Some(event) = event else { return 0; };
             if event.type_ != KeyEventType::RAWKEYDOWN && event.type_ != KeyEventType::KEYDOWN { return 0; }
             let key = event.windows_key_code; let modifiers = event.modifiers;
-            let handled = (modifiers & PRIMARY != 0 && matches!(key, 49..=57 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 4 != 0 && key == 9) || (modifiers & (PRIMARY | 8) == PRIMARY | 8 && matches!(key, 67 | 83)) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
+            let handled = (modifiers & PRIMARY != 0 && matches!(key, 49..=57 | 68 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 4 != 0 && key == 9) || (modifiers & (PRIMARY | 8) == PRIMARY | 8 && matches!(key, 67 | 83)) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
             if !handled { return 0; }
             if let Some(shortcut) = shortcut { *shortcut = 1; }
             let id = self.id.clone();

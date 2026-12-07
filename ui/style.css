@@ -1548,6 +1548,25 @@ body.compact .sidebar-resizer {
 }
 
 .setting-row,
+#btn-bookmark.active svg {
+  fill: currentColor;
+}
+
+.bookmark-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
 .mod-row {
   display: flex;
   align-items: center;

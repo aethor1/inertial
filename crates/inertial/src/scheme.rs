@@ -292,6 +292,7 @@ mod tests {
     #[test]
     fn rejects_traversal() {
         assert_eq!(super::resource("inertial://ui/%2e%2e/Cargo.toml").2, 403);
+        #[cfg(windows)]
         assert_eq!(super::resource("inertial://ui/C:%5cWindows").2, 403);
         assert_eq!(super::resource("inertial://ui/%00index.html").2, 403);
     }

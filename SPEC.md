@@ -23,7 +23,7 @@ Windows 11 x64 browser. Rust shell around CEF (Chromium Embedded Framework, Chro
 
 ## Shortcuts (registered at browser level, they beat the page)
 - Ctrl+] next workspace, Ctrl+[ previous workspace (wraps).
-- Ctrl+T new tab, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab next/prev tab in workspace, Ctrl+L focus url, Ctrl+Shift+T reopen closed, Ctrl+Alt+C toggle compact mode, Ctrl+Alt+S split with next tab, Shift+Esc task manager, Ctrl+1..9 workspace N.
+- Ctrl+T new tab, Ctrl+W close, Ctrl+D bookmark or unbookmark the page, Ctrl+Tab / Ctrl+Shift+Tab next/prev tab in workspace, Ctrl+L focus url, Ctrl+Shift+T reopen closed, Ctrl+Alt+C toggle compact mode, Ctrl+Alt+S split with next tab, Shift+Esc task manager, Ctrl+1..9 workspace N.
 
 ## Crates / ownership
 | Path | Owner | What |
@@ -38,7 +38,7 @@ Windows 11 x64 browser. Rust shell around CEF (Chromium Embedded Framework, Chro
 UI → core: `window.inertial.send({cmd, ...args})` (implemented via CEF message router / `cefQuery`).
 Core → UI: `window.inertial.on(event, handler)`; core calls `window.__inertialEmit(event, data)`.
 
-Commands: `tab.new {url?, workspace?}`, `tab.activate {id}`, `tab.close {id}`, `tab.move {id, index, folder?, workspace?}`, `tab.pin {id, pinned}`, `tab.sleep {id}`, `tab.wake {id}`, `nav.go {id, url}`, `nav.back {id}`, `nav.forward {id}`, `nav.reload {id}`, `workspace.switch {id}`, `workspace.next`, `workspace.prev`, `workspace.create {name, icon, theme}`, `workspace.update {id, ...}`, `workspace.delete {id}`, `essential.add {tabId}`, `essential.open {id}`, `essential.remove {id}`, `folder.create {name, workspace}`, `folder.update {id, name?, collapsed?}`, `folder.delete {id}`, `split.open {tabIds, layout}`, `split.close`, `split.resize {ratios}`, `glance.open {url}`, `glance.close`, `glance.expand`, `compact.toggle`, `mods.list`, `mods.toggle {file, enabled}`, `settings.set {key, value}`, `agent.toggle {enabled}`, `taskmgr.subscribe {on}`, `taskmgr.kill {pid}`, `ui.layout {sidebarWidth, compact, contentRect}`.
+Commands: `tab.new {url?, workspace?}`, `tab.activate {id}`, `tab.close {id}`, `tab.move {id, index, folder?, workspace?}`, `tab.pin {id, pinned}`, `tab.sleep {id}`, `tab.wake {id}`, `nav.go {id, url}`, `nav.back {id}`, `nav.forward {id}`, `nav.reload {id}`, `workspace.switch {id}`, `workspace.next`, `workspace.prev`, `workspace.create {name, icon, theme}`, `workspace.update {id, ...}`, `workspace.delete {id}`, `essential.add {tabId}`, `essential.open {id}`, `essential.remove {id}`, `bookmark.toggle {tabId}`, `bookmark.open {id}`, `bookmark.remove {id}`, `folder.create {name, workspace}`, `folder.update {id, name?, collapsed?}`, `folder.delete {id}`, `split.open {tabIds, layout}`, `split.close`, `split.resize {ratios}`, `glance.open {url}`, `glance.close`, `glance.expand`, `compact.toggle`, `mods.list`, `mods.toggle {file, enabled}`, `settings.set {key, value}`, `agent.toggle {enabled}`, `taskmgr.subscribe {on}`, `taskmgr.kill {pid}`, `ui.layout {sidebarWidth, compact, contentRect}`.
 
 Events: `state` (full State below, sent on every change, debounced 16 ms), `taskmgr` (TaskSnapshot every 1 s while subscribed), `mods` (list of `{file, enabled, css}`), `power` (`{onBattery, batterySaver, percent}`).
 
@@ -47,6 +47,7 @@ State = {
   activeWorkspace: string,
   workspaces: [{id, name, icon, theme: {accent, gradient: string[], grain, mode}}],
   essentials: [{id, url, title, favicon}],
+  bookmarks: [{id, url, title, favicon}],
   folders: [{id, workspace, name, collapsed, parent?}],
   tabs: [{id, workspace, folder?, pinned, url, title, favicon, loading, audible, muted,
           sleep: "live"|"throttled"|"frozen"|"discarded", lastActive: number}],

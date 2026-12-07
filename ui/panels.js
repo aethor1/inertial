@@ -33,6 +33,8 @@ export function syncPanelsState(state) {
   lastState = state;
   if (currentOverlay?.type === "settings") {
     renderSettingsBody(currentOverlay.body, state);
+  } else if (currentOverlay?.type === "bookmarks") {
+    renderBookmarksBody(currentOverlay.body, state);
   }
 }
 
@@ -321,6 +323,19 @@ export function openPalette(state, initialQuery = "", options = {}) {
       }
     }
 
+    for (const b of lastState?.bookmarks || []) {
+      if (out.length >= MAX_PALETTE_ITEMS) break;
+      if (ql && !(b.title || "").toLowerCase().includes(ql) && !(b.url || "").toLowerCase().includes(ql)) continue;
+      out.push({
+        kind: "bookmark",
+        tab: b,
+        title: b.title || b.url,
+        subtitle: b.url,
+        badge: "Bookmark",
+        run: () => sendFn({ cmd: "bookmark.open", id: b.id })
+      });
+    }
+
     const cmds = buildCommands().filter((c) => {
       if (!ql) return true;
       return c.title.toLowerCase().includes(ql) || c.subtitle.toLowerCase().includes(ql);
@@ -359,7 +374,7 @@ export function openPalette(state, initialQuery = "", options = {}) {
       row.setAttribute("aria-selected", String(idx === selectedIndex));
       if (idx === selectedIndex) row.classList.add("selected");
 
-      if (item.kind === "tab") {
+      if (item.kind === "tab" || item.kind === "bookmark") {
         row.appendChild(createFavicon(item.tab.favicon, item.tab.title, item.tab.url, "palette-icon"));
       } else {
         const ic = document.createElement("span");
@@ -743,6 +758,59 @@ function renderModsBody(body, mods) {
   if (refocusBtn) {
     refocusBtn.focus({ preventScroll: true });
   }
+}
+
+function renderBookmarksBody(body, state) {
+  body.textContent = "";
+  const bookmarks = state?.bookmarks || [];
+  if (!bookmarks.length) {
+    const empty = document.createElement("div");
+    empty.className = "modal-empty";
+    empty.textContent = `No bookmarks yet. Press ${keyLabel("Ctrl+D")} or the star to bookmark the current page.`;
+    body.appendChild(empty);
+    return;
+  }
+  for (const bookmark of bookmarks) {
+    const row = document.createElement("div");
+    row.className = "mod-row";
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "bookmark-open";
+    open.appendChild(createFavicon(bookmark.favicon, bookmark.title, bookmark.url, "palette-icon"));
+    const info = document.createElement("div");
+    info.className = "mod-info";
+    const name = document.createElement("div");
+    name.className = "mod-name";
+    name.textContent = bookmark.title || bookmark.url;
+    const url = document.createElement("code");
+    url.className = "mod-preview";
+    url.textContent = bookmark.url;
+    info.appendChild(name);
+    info.appendChild(url);
+    open.appendChild(info);
+    open.addEventListener("click", () => {
+      sendFn({ cmd: "bookmark.open", id: bookmark.id });
+      closeOverlay(false);
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "icon-btn";
+    remove.setAttribute("aria-label", `Remove bookmark ${bookmark.title || bookmark.url}`);
+    remove.title = "Remove bookmark";
+    remove.appendChild(createIcon("trash"));
+    remove.addEventListener("click", () => sendFn({ cmd: "bookmark.remove", id: bookmark.id }));
+    row.appendChild(open);
+    row.appendChild(remove);
+    body.appendChild(row);
+  }
+}
+
+export function openBookmarks() {
+  const { dialog, body, closeBtn } = makePanelShell("Bookmarks", "book");
+  const entry = mountOverlay("bookmarks", dialog);
+  entry.body = body;
+  renderBookmarksBody(body, lastState);
+  closeBtn.focus();
 }
 
 export function openMods(mods = null) {
