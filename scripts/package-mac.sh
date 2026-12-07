@@ -45,8 +45,10 @@ EOF
 }
 
 dist="$root/dist"
-app="$dist/Inertial.app"
-rm -rf "$app"
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+app="$stage/Inertial.app"
+mkdir -p "$dist"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp "$target/release/inertial-browser" "$app/Contents/MacOS/Inertial"
 plist "$app/Contents/Info.plist" Inertial "$identifier" no
@@ -61,12 +63,8 @@ for kind in "" GPU Renderer Plugin Alerts Aperitif "Aperitif Alerts" "Aperitif G
     plist "$contents/Info.plist" "$name" "$identifier.helper$suffix" yes
 done
 
-stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
-ditto "$app" "$stage/Inertial.app"
 ln -s /Applications "$stage/Applications"
 dmg="$dist/Inertial-$version-$arch.dmg"
 rm -f "$dmg"
 hdiutil create -quiet -volname Inertial -srcfolder "$stage" -ov -format UDZO "$dmg"
-echo "$app"
 echo "$dmg"
