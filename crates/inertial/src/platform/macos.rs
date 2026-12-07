@@ -26,6 +26,7 @@ pub type NativeWindow = *mut c_void;
 const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static QUIT: OnceLock<fn()> = OnceLock::new();
+static TOGGLE_SIDEBAR: OnceLock<fn()> = OnceLock::new();
 
 pub fn native(window: &cef::Window) -> NativeWindow {
     window.window_handle()
@@ -77,6 +78,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(toggleSidebar:))]
+        unsafe fn toggle_sidebar(&self, _sender: Option<&AnyObject>) {
+            if let Some(toggle) = TOGGLE_SIDEBAR.get() {
+                toggle();
+            }
+        }
+
         #[unsafe(method(terminate:))]
         unsafe fn terminate(&self, _sender: Option<&AnyObject>) {
             if let Some(quit) = QUIT.get() {
@@ -109,8 +117,9 @@ impl InertialApplication {
     }
 }
 
-pub fn setup_app(quit: fn()) -> Result<(), String> {
+pub fn setup_app(quit: fn(), toggle_sidebar: fn()) -> Result<(), String> {
     let _ = QUIT.set(quit);
+    let _ = TOGGLE_SIDEBAR.set(toggle_sidebar);
     let _ = InertialApplication::shared_application();
     let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
     let app = NSApp(mtm);
@@ -199,6 +208,15 @@ unsafe fn install_menu(app: &NSApplication) {
     item(edit, "Paste", Some(sel!(paste:)), "v", COMMAND);
     item(edit, "Select All", Some(sel!(selectAll:)), "a", COMMAND);
     submenu(bar, edit);
+    let view = menu("View");
+    item(
+        view,
+        "Toggle Sidebar",
+        Some(sel!(toggleSidebar:)),
+        "c",
+        COMMAND | OPTION,
+    );
+    submenu(bar, view);
     let window = menu("Window");
     item(
         window,

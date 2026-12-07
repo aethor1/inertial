@@ -1,4 +1,5 @@
 import { WORKSPACE_ICONS, createFavicon, createIcon } from "./icons.js";
+import { IS_MAC, keyLabel } from "./platform.js";
 
 let currentOverlay = null;
 let lastState = null;
@@ -387,7 +388,7 @@ export function openPalette(state, initialQuery = "", options = {}) {
       } else if (item.shortcut) {
         const sc = document.createElement("span");
         sc.className = "palette-kbd";
-        sc.textContent = item.shortcut;
+        sc.textContent = keyLabel(item.shortcut);
         row.appendChild(sc);
       }
 
@@ -572,9 +573,10 @@ function renderSettingsBody(body, state) {
   const agentSwitch = createSwitch(Boolean(state?.agentEnabled), "Toggle agent control", (next) => {
     sendFn({ cmd: "agent.toggle", enabled: next });
   });
+  agentSwitch.disabled = IS_MAC;
   addRow(
     "Agent Control",
-    "Allow local CLI agents to connect via authenticated Windows named pipe.",
+    IS_MAC ? "Not available on macOS yet." : "Allow local CLI agents to connect via authenticated Windows named pipe.",
     agentSwitch
   );
 
@@ -606,7 +608,7 @@ function renderSettingsBody(body, state) {
   batSelect.className = "field-select";
   batSelect.setAttribute("aria-label", "Battery saver behaviour");
   for (const [val, label] of [
-    ["auto", "Auto (follow Windows)"],
+    ["auto", IS_MAC ? "Auto (follow Low Power Mode)" : "Auto (follow Windows)"],
     ["always", "Always on"],
     ["never", "Never"]
   ]) {
@@ -639,7 +641,7 @@ function renderSettingsBody(body, state) {
   reduceLabel.appendChild(reduceTxt);
   addRow(
     "Reduce Animations on Battery Saver",
-    "Disable UI motion transitions while Windows battery saver is active.",
+    IS_MAC ? "Disable UI motion transitions while Low Power Mode is on." : "Disable UI motion transitions while Windows battery saver is active.",
     reduceLabel
   );
 
@@ -691,7 +693,9 @@ function renderModsBody(body, mods) {
   body.textContent = "";
   const desc = document.createElement("p");
   desc.className = "modal-note";
-  desc.textContent = "CSS files in %APPDATA%\\Inertial\\mods\\ apply live to the browser chrome.";
+  desc.textContent = IS_MAC
+    ? "CSS files in ~/Library/Application Support/Inertial/mods/ apply to the browser chrome."
+    : "CSS files in %APPDATA%\\Inertial\\mods\\ apply live to the browser chrome.";
   body.appendChild(desc);
 
   if (!mods.length) {

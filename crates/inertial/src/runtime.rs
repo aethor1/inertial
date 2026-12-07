@@ -3324,6 +3324,7 @@ wrap_window_delegate! {
             self.ui.browser().and_then(|b| b.host()).map(|h| h.try_close_browser()).unwrap_or(1)
         }
         fn can_resize(&self, _window: Option<&mut Window>) -> i32 { 1 }
+        fn with_standard_window_buttons(&self, _window: Option<&mut Window>) -> i32 { 1 }
         fn can_maximize(&self, _window: Option<&mut Window>) -> i32 { 1 }
         fn can_minimize(&self, _window: Option<&mut Window>) -> i32 { 1 }
         fn window_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
@@ -3939,6 +3940,11 @@ wrap_request_handler! {
 }
 
 #[cfg(target_os = "macos")]
+fn toggle_sidebar() {
+    later(0, |core| core.shortcut(67, PRIMARY | 8));
+}
+
+#[cfg(target_os = "macos")]
 fn quit() {
     later(0, |core| match core.window.clone() {
         Some(window) => window.close(),
@@ -3964,7 +3970,7 @@ pub fn run() -> Result<(), String> {
         std::process::exit(exit);
     }
     #[cfg(target_os = "macos")]
-    platform::setup_app(quit)?;
+    platform::setup_app(quit, toggle_sidebar)?;
     let browser_ms = platform::process_age_ms();
     let launch_urls = launch::launch_urls();
     let Some(_instance) = platform::SingleInstance::acquire()? else {

@@ -1,5 +1,6 @@
 import { createFavicon, createIcon } from "./icons.js";
 import { closeMenu, openMenu } from "./menu.js";
+import { IS_MAC, keyLabel } from "./platform.js";
 import {
   closeOverlay,
   initPanels,
@@ -286,14 +287,18 @@ function flushLayout(force = false) {
   const rect = el.content.getBoundingClientRect();
   const compact = Boolean(state?.compact);
   const peeking = compact && document.body.classList.contains("sidebar-peek");
-  const minX = peeking ? Math.round(sidebarWidth + 16) : -Infinity;
+  const minX = peeking
+    ? Math.round(sidebarWidth + 16)
+    : compact
+      ? Math.round(el.hotzone.getBoundingClientRect().width)
+      : -Infinity;
   let contentRect = {
     x: Math.round(rect.x),
     y: Math.round(rect.y),
     width: Math.round(rect.width),
     height: Math.round(rect.height)
   };
-  if (peeking) {
+  if (compact) {
     const clipped = clipRectLeft(contentRect, minX);
     if (clipped) contentRect = clipped;
   }
@@ -315,7 +320,7 @@ function flushLayout(force = false) {
         width: Math.round(b.width),
         height: Math.round(b.height)
       };
-      const finalRect = peeking ? clipRectLeft(raw, minX) : (raw.width > 0 && raw.height > 0 ? raw : null);
+      const finalRect = compact ? clipRectLeft(raw, minX) : (raw.width > 0 && raw.height > 0 ? raw : null);
       if (finalRect) {
         splitRects[pane.dataset.tabId] = finalRect;
       }
@@ -333,7 +338,7 @@ function flushLayout(force = false) {
         height: Math.round(b.height)
       };
       if (raw.width > 0 && raw.height > 0) {
-        glanceRect = peeking ? clipRectLeft(raw, minX) : raw;
+        glanceRect = compact ? clipRectLeft(raw, minX) : raw;
       }
     }
   }
@@ -1320,7 +1325,7 @@ function renderToolbar() {
     lastToolbarPlaceholder = display.isPlaceholder;
     el.urlBarBtn.classList.toggle("is-placeholder", display.isPlaceholder);
   }
-  const urlTitle = display.fullUrl || "Search or enter URL (Ctrl+L)";
+  const urlTitle = display.fullUrl || `Search or enter URL (${keyLabel("Ctrl+L")})`;
   if (urlTitle !== lastToolbarUrlTitle) {
     lastToolbarUrlTitle = urlTitle;
     el.urlBarBtn.title = urlTitle;
@@ -2314,6 +2319,7 @@ function wireEvents() {
     openPalette(state, initial, { mode: "navigate" });
   });
 
+  el.btnCompact.title = `Compact mode (${keyLabel("Ctrl+Alt+C")})`;
   el.btnCompact.addEventListener("click", () => {
     send({ cmd: "compact.toggle" });
   });
@@ -2506,10 +2512,11 @@ function wireEvents() {
       return;
     }
 
-    if (!ev.ctrlKey) return;
+    const primary = IS_MAC ? ev.metaKey : ev.ctrlKey;
+    if (!primary && !(ev.ctrlKey && ev.key === "Tab")) return;
     const key = ev.key.toLowerCase();
 
-    if (!ev.altKey && ev.key === "Tab") {
+    if (ev.ctrlKey && !ev.altKey && ev.key === "Tab") {
       const tabs = workspaceTabs(state?.activeWorkspace);
       if (tabs.length) {
         ev.preventDefault();
