@@ -1,0 +1,37 @@
+[spike   1894 ms] context initialized
+[spike   2159 ms] ui on_after_created id=1: BridgedContentView frame=(0,0 1000x668) hidden=false subviews=2 superview=[NSKVONotifying_CefThemeFrame (0,0 1000x700) flipped=false] nswindow_visible=false
+[spike   2168 ms] ui got focus
+[spike   2201 ms] cef initialized
+[spike   2515 ms] ui got focus
+[spike   3002 ms] start: cef window is_valid=1
+[spike   3002 ms] start: window handle: NSKVONotifying_BridgedContentView frame=(0,0 1000x668) hidden=false subviews=2 superview=[NSKVONotifying_CefThemeFrame (0,0 1000x700) flipped=false] nswindow_visible=true
+[spike   3002 ms] create tab A requested rect=(260,40 600x400) hidden=false -> 1
+[87554:1089010:1206/201608.566048:ERROR:cef/libcef/browser/browser_host_create.cc:249] Chrome style is not supported for this browser
+[spike   3028 ms] A on_after_created id=2: CefBrowserHostView frame=(260,40 600x400) hidden=false subviews=1 superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike   3433 ms] ui load end status=200
+[spike   3433 ms] A load end status=200
+[spike   6003 ms] A before move: NSKVONotifying_CefBrowserHostView frame=(260,40 600x400) hidden=false subviews=1 superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike   6005 ms] A after move to top-left (300,80 500x300): NSKVONotifying_CefBrowserHostView frame=(300,288 500x300) hidden=false subviews=1 superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike   7285 ms] ui got focus
+[spike   7288 ms] ui got focus
+[spike   7518 ms] A after setHidden(YES): CefBrowserHostView frame=(300,288 500x300) hidden=true subviews=1 superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike   9025 ms] A after show + move to (260,40 700x460): CefBrowserHostView frame=(260,168 700x460) hidden=false subviews=1 superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike   9026 ms] create tab B requested rect=(260,520 330x140) hidden=true -> 1
+[87554:1089010:1206/201614.592360:ERROR:cef/libcef/browser/browser_host_create.cc:249] Chrome style is not supported for this browser
+[spike   9118 ms] B on_after_created id=3: CefBrowserHostView frame=(260,520 330x140) hidden=false subviews=1 superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike   9140 ms] B got focus
+[spike   9282 ms] B load end status=200
+[spike  12027 ms] B created hidden: NSKVONotifying_CefBrowserHostView frame=(260,520 330x140) hidden=false subviews=1 superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike  12027 ms] B after setHidden(NO): NSKVONotifying_CefBrowserHostView frame=(260,520 330x140) hidden=false subviews=1 superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike  14027 ms] closing B with close_browser(1), NOT detached first
+[spike  14028 ms] B do_close
+[spike  14030 ms] can_close: closing 2 tabs
+[spike  14030 ms] A do_close
+[spike  14030 ms] ui do_close
+[spike  14030 ms] can_close: closing 0 tabs
+[spike  14061 ms] can_close: closing 0 tabs
+[spike  14102 ms] ui on_before_close
+[spike  14113 ms] window destroyed
+[spike  14132 ms] message loop exited
+[spike  14144 ms] A on_before_close
+[spike  14145 ms] B on_before_close

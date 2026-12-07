@@ -1,0 +1,58 @@
+[spike    128 ms] --load-extension=spike/macos-embed/test-extension
+[spike    259 ms] context initialized
+[spike    357 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike    393 ms] ui on_after_created id=1 style=ALLOY
+[spike    398 ms] ui got focus
+[spike    416 ms] cef initialized
+[spike    544 ms] ui got focus
+[spike    639 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike    706 ms] ui load end status=200
+[spike   1217 ms] config: window=ALLOY tabs=ALLOY host=overlay hold=false
+[spike   1237 ms] A on_after_created id=2 style=ALLOY
+[spike   1240 ms] A got focus
+[spike   1248 ms] ui got focus
+[spike   1250 ms] create tab A at (260,40 340x300)
+[spike   1262 ms] B on_after_created id=3 style=ALLOY
+[spike   1265 ms] B got focus
+[spike   1272 ms] ui got focus
+[spike   1275 ms] create tab B at (620,40 340x300)
+[spike   1292 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   1316 ms] A load end status=200
+[spike   1320 ms] B load end status=200
+[spike   2190 ms] ui got focus
+[spike   2792 ms] ui key down windows_key_code=91 modifiers=1152
+[spike   4276 ms] ui actual runtime style: Some("ALLOY")
+[spike   4276 ms] A actual runtime style: Some("ALLOY")
+[spike   4276 ms] B actual runtime style: Some("ALLOY")
+[spike   4276 ms] A overlay bounds=(260,40 340x300) visible=1 drawn=1 view_visible=1
+[spike   4276 ms] B overlay bounds=(620,40 340x300) visible=1 drawn=1 view_visible=1
+[spike   4277 ms] NSApp windows: 3
+[spike   4280 ms] A after set_bounds(260,360 340x280): overlay bounds=(260,360 340x280) visible=1 drawn=1 view_visible=1
+[spike   4284 ms] B after hide: overlay bounds=(620,40 340x300) visible=0 drawn=0 view_visible=1
+[spike   4298 ms] B after show: overlay bounds=(620,40 340x300) visible=1 drawn=1 view_visible=1
+[spike   5799 ms] closing B with close_browser(1)
+[spike   5799 ms] B do_close -> 1
+[spike   8300 ms] after closing B: window valid=1 B=overlay bounds=(620,40 340x300) visible=1 drawn=1 view_visible=1
+[spike   8324 ms] C on_after_created id=4 style=ALLOY
+[spike   8326 ms] C got focus
+[spike   8347 ms] create tab C at (620,40 340x300)
+[spike   8355 ms] C navigating to https://example.com/ for the extension check
+[spike   8360 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   8411 ms] C input Example Domain
+[spike   8525 ms] C input EXT RAN in example.com
+[spike   8526 ms] C load end status=200
+[spike   8527 ms] C input EXT RAN in example.com
+[spike  12356 ms] C actual runtime style: Some("ALLOY") overlay bounds=(620,40 340x300) visible=1 drawn=1 view_visible=1
+[spike  12357 ms] main menu: 1 items ["spike(0)"]
+[spike  12357 ms] SCRIPTED CHECKS DONE, closing the window in 1 s
+[spike  13358 ms] can_close: closing 3 tabs
+[spike  13358 ms] A do_close -> 1
+[spike  13358 ms] B do_close -> 1
+[spike  13358 ms] C do_close -> 1
+[spike  13358 ms] ui do_close -> 0
+[spike  13358 ms] can_close: closing 3 tabs
+[spike  13358 ms] A do_close -> 1
+[spike  13358 ms] B do_close -> 1
+[spike  13358 ms] C do_close -> 1
+[spike  13402 ms] ui on_before_close
+[spike  13403 ms] window destroyed

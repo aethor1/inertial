@@ -1,0 +1,66 @@
+[spike   3417 ms] context initialized
+[spike   3987 ms] ui on_after_created id=1 style=ALLOY: BridgedContentView frame=(0,0 1000x668) hidden=false superview=[NSKVONotifying_CefThemeFrame (0,0 1000x700) flipped=false] nswindow_visible=false
+[spike   4053 ms] ui got focus
+[spike   4089 ms] cef initialized
+[spike   5328 ms] ui got focus
+[spike   5632 ms] window runtime style requested: ALLOY
+[spike   5632 ms] start: cef window is_valid=1
+[spike   5633 ms] start: window content view: NSKVONotifying_BridgedContentView frame=(0,0 1000x668) hidden=false superview=[NSKVONotifying_CefThemeFrame (0,0 1000x700) flipped=false] nswindow_visible=true
+[spike   5634 ms] create native tab A at (260,40 700x280) -> 1
+[88384:1094413:1206/201822.773052:ERROR:cef/libcef/browser/views/browser_view_impl.cc:317] Cannot add Chrome style BrowserView to Alloy style Window
+[spike   5667 ms] create overlay tab D at (260,340 700x300) visible=1 drawn=1
+[88384:1094413:1206/201822.835944:ERROR:cef/libcef/browser/browser_host_create.cc:249] Chrome style is not supported for this browser
+[spike   5772 ms] A on_after_created id=2 style=ALLOY: CefBrowserHostView frame=(260,40 700x280) hidden=false superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike   6710 ms] A load end status=200
+[spike   6710 ms] ui load end status=200
+[spike   8669 ms] A actual runtime style: ALLOY
+[spike   8669 ms] A: NSKVONotifying_CefBrowserHostView frame=(260,40 700x280) hidden=false superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike   8669 ms] D overlay bounds=(260,340 700x300) visible=1 drawn=1
+[spike   8671 ms] D after set_bounds(300,360 600x260): (300,360 600x260)
+[spike   8675 ms] ui got focus
+[spike   8676 ms] ui got focus
+[spike   8681 ms] D after set_visible(0): visible=0
+[spike   8683 ms] ui got focus
+[spike   8684 ms] D after set_visible(1): visible=1
+[spike  10684 ms] closing native A with close_browser(1), do_close returns 1, not detached
+[spike  10684 ms] A do_close -> 1
+[spike  13185 ms] after closing native A: cef window is_valid=1
+[spike  13185 ms] after closing native A: window content view: NSKVONotifying_BridgedContentView frame=(0,0 1000x668) hidden=false superview=[NSKVONotifying_CefThemeFrame (0,0 1000x700) flipped=false] nswindow_visible=true
+[spike  13185 ms] closing overlay D with close_browser(1)
+[spike  15686 ms] after closing overlay D: cef window is_valid=1
+[spike  15686 ms] after closing overlay D: window content view: NSKVONotifying_BridgedContentView frame=(0,0 1000x668) hidden=false superview=[NSKVONotifying_CefThemeFrame (0,0 1000x700) flipped=false] nswindow_visible=true
+[spike  15686 ms] create native tab C at (260,40 340x300) -> 1
+[88384:1094413:1206/201832.828028:ERROR:cef/libcef/browser/views/browser_view_impl.cc:317] Cannot add Chrome style BrowserView to Alloy style Window
+[spike  15715 ms] ui got focus
+[spike  15719 ms] create overlay tab E at (620,40 340x300) visible=1 drawn=1
+[88384:1094413:1206/201832.850757:ERROR:cef/libcef/browser/browser_host_create.cc:249] Chrome style is not supported for this browser
+[spike  15762 ms] C on_after_created id=3 style=ALLOY: CefBrowserHostView frame=(260,40 340x300) hidden=false superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike  15777 ms] C got focus
+[spike  15815 ms] C load end status=200
+[spike  18720 ms] C actual runtime style: ALLOY
+[spike  18721 ms] C: NSKVONotifying_CefBrowserHostView frame=(260,40 340x300) hidden=false superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike  18721 ms] C after place() with y flip: NSKVONotifying_CefBrowserHostView frame=(260,328 340x300) hidden=false superview=[NSKVONotifying_BridgedContentView (0,0 1000x668) flipped=false] nswindow_visible=true
+[spike  18721 ms] main menu: 1 items ["spike(0)"]
+[spike  18721 ms] SCRIPTED CHECKS DONE, interactive phase
+[spike  32800 ms] ui got focus
+[spike  32802 ms] ui got focus
+[spike  36474 ms] ui got focus
+[spike  56348 ms] ui got focus
+[spike 155960 ms] ui got focus
+[spike 183418 ms] ui got focus
+[spike 188112 ms] ui key down windows_key_code=72 modifiers=0 native=0
+[spike 188126 ms] ui key down windows_key_code=69 modifiers=0 native=0
+[spike 188146 ms] ui key down windows_key_code=76 modifiers=0 native=0
+[spike 188154 ms] ui key down windows_key_code=76 modifiers=0 native=0
+[spike 188171 ms] ui key down windows_key_code=79 modifiers=0 native=0
+[spike 188192 ms] ui key down windows_key_code=91 modifiers=1152 native=55
+[spike 188269 ms] ui key down windows_key_code=65 modifiers=128 native=0
+[spike 188279 ms] ui key down windows_key_code=91 modifiers=1152 native=55
+[spike 188296 ms] ui key down windows_key_code=67 modifiers=128 native=8
+[spike 188517 ms] ui key down windows_key_code=91 modifiers=1152 native=55
+[spike 188535 ms] ui key down windows_key_code=86 modifiers=128 native=9
+[spike 188583 ms] ui key down windows_key_code=88 modifiers=0 native=0
+[spike 188769 ms] ui got focus
+[spike 188825 ms] ui key down windows_key_code=65 modifiers=0 native=0
+[spike 188842 ms] ui key down windows_key_code=65 modifiers=0 native=0
+[spike 197456 ms] ui got focus

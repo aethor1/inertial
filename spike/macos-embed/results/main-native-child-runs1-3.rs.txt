@@ -1,0 +1,796 @@
+mod mac;
+
+use cef::{args::Args, *};
+use objc2::{class, msg_send, runtime::AnyObject};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use std::{
+    cell::RefCell,
+    sync::{Arc, LazyLock, Mutex},
+    time::Instant,
+};
+
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+pub fn log(line: impl AsRef<str>) {
+    println!("[spike {:>6} ms] {}", START.elapsed().as_millis(), line.as_ref());
+}
+
+#[derive(Default)]
+struct Spike {
+    window: Option<Window>,
+    ui: Option<BrowserView>,
+    window_gone: bool,
+    tabs: Vec<(String, Browser)>,
+    overlays: Vec<(String, OverlayController, BrowserView)>,
+    open: usize,
+}
+
+thread_local! { static S: RefCell<Spike> = RefCell::new(Spike::default()); }
+
+fn chrome_window() -> bool {
+    std::env::var("SPIKE_WINDOW_STYLE").as_deref() == Ok("chrome")
+}
+
+fn chrome_tabs() -> bool {
+    std::env::var("SPIKE_TAB_STYLE").as_deref() != Ok("alloy")
+}
+
+fn window() -> Option<Window> {
+    S.with(|s| s.borrow().window.clone())
+}
+
+fn tab(name: &str) -> Option<Browser> {
+    S.with(|s| {
+        s.borrow()
+            .tabs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, b)| b.clone())
+    })
+}
+
+fn overlay(name: &str) -> Option<(OverlayController, BrowserView)> {
+    S.with(|s| {
+        s.borrow()
+            .overlays
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, c, v)| (c.clone(), v.clone()))
+    })
+}
+
+fn maybe_quit() {
+    let (gone, open) = S.with(|s| (s.borrow().window_gone, s.borrow().open));
+    if gone && open == 0 {
+        log("all browsers closed and window gone, quitting message loop");
+        quit_message_loop();
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+wrap_task! {
+    struct Later { job: Arc<Mutex<Option<Job>>> }
+    impl Task {
+        fn execute(&self) {
+            let job = self.job.lock().unwrap().take();
+            if let Some(job) = job { job(); }
+        }
+    }
+}
+
+fn later(ms: i64, job: impl FnOnce() + Send + 'static) {
+    let mut task = Later::new(Arc::new(Mutex::new(Some(Box::new(job) as Job))));
+    post_delayed_task(ThreadId::UI, Some(&mut task), ms);
+}
+
+fn style_name(style: RuntimeStyle) -> &'static str {
+    if style == RuntimeStyle::CHROME {
+        "CHROME"
+    } else if style == RuntimeStyle::ALLOY {
+        "ALLOY"
+    } else {
+        "DEFAULT"
+    }
+}
+
+fn nsview(browser: &Browser) -> *mut AnyObject {
+    browser
+        .host()
+        .map(|host| host.window_handle().cast())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn rect_str(r: NSRect) -> String {
+    format!(
+        "({:.0},{:.0} {:.0}x{:.0})",
+        r.origin.x, r.origin.y, r.size.width, r.size.height
+    )
+}
+
+fn class_name(object: &AnyObject) -> String {
+    object.class().name().to_string_lossy().into_owned()
+}
+
+fn describe(label: &str, view: *mut AnyObject) {
+    if view.is_null() {
+        log(format!("{label}: view is null"));
+        return;
+    }
+    unsafe {
+        let v = &*view;
+        let frame: NSRect = msg_send![v, frame];
+        let hidden: bool = msg_send![v, isHidden];
+        let superview: *mut AnyObject = msg_send![v, superview];
+        let sup = if superview.is_null() {
+            "none".to_string()
+        } else {
+            let s = &*superview;
+            let sframe: NSRect = msg_send![s, frame];
+            let flipped: bool = msg_send![s, isFlipped];
+            format!("{} {} flipped={flipped}", class_name(s), rect_str(sframe))
+        };
+        let win: *mut AnyObject = msg_send![v, window];
+        let visible = !win.is_null() && {
+            let visible: bool = msg_send![&*win, isVisible];
+            visible
+        };
+        log(format!(
+            "{label}: {} frame={} hidden={hidden} superview=[{sup}] nswindow_visible={visible}",
+            class_name(v),
+            rect_str(frame)
+        ));
+    }
+}
+
+fn place(view: *mut AnyObject, x: f64, y: f64, w: f64, h: f64) {
+    if view.is_null() {
+        return;
+    }
+    unsafe {
+        let v = &*view;
+        let superview: *mut AnyObject = msg_send![v, superview];
+        if superview.is_null() {
+            log("place: no superview");
+            return;
+        }
+        let s = &*superview;
+        let sframe: NSRect = msg_send![s, frame];
+        let flipped: bool = msg_send![s, isFlipped];
+        let oy = if flipped { y } else { sframe.size.height - y - h };
+        let rect = NSRect::new(NSPoint::new(x, oy), NSSize::new(w, h));
+        let _: () = msg_send![v, setFrame: rect];
+    }
+}
+
+fn log_menu() {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let menu: *mut AnyObject = msg_send![&*app, mainMenu];
+        if menu.is_null() {
+            log("main menu: none");
+            return;
+        }
+        let count: isize = msg_send![&*menu, numberOfItems];
+        let mut titles = Vec::new();
+        for i in 0..count {
+            let item: *mut AnyObject = msg_send![&*menu, itemAtIndex: i];
+            let title: *mut NSString = msg_send![&*item, title];
+            let sub: *mut AnyObject = msg_send![&*item, submenu];
+            let subcount: isize = if sub.is_null() {
+                0
+            } else {
+                msg_send![&*sub, numberOfItems]
+            };
+            titles.push(format!("{}({subcount})", (*title).to_string()));
+        }
+        log(format!("main menu: {count} items {titles:?}"));
+    }
+}
+
+fn log_window(label: &str) {
+    match window() {
+        Some(w) => {
+            let handle: *mut AnyObject = w.window_handle().cast();
+            log(format!("{label}: cef window is_valid={}", w.is_valid()));
+            describe(&format!("{label}: window content view"), handle);
+        }
+        None => log(format!("{label}: NO WINDOW")),
+    }
+}
+
+const UI_URL: &str = "data:text/html,<body style='margin:0;background:rgb(40,40,48);color:white;font:15px -apple-system'><div style='width:240px;padding:12px'><b>UI VIEW</b><br>Alloy BrowserView, fills the window<br><input id=ui placeholder='ui input' style='margin-top:8px;width:210px;font-size:15px'></div></body>";
+
+fn tab_url(name: &str, color: &str, how: &str) -> String {
+    format!("data:text/html,<body style='margin:0;padding:16px;background:{color};color:white;font:22px -apple-system'><b>TAB {name}</b><br>{how}<br><input placeholder='tab {name} input' style='font-size:18px;margin-top:10px'></body>")
+}
+
+fn create_native_tab(name: &str, color: &str, rect: Rect) {
+    let Some(w) = window() else {
+        log("create_native_tab: no window");
+        return;
+    };
+    let info = WindowInfo {
+        runtime_style: RuntimeStyle::CHROME,
+        ..Default::default()
+    }
+    .set_as_child(w.window_handle(), &rect);
+    let mut client = SpikeClient::new(name.to_string());
+    let ok = browser_host_create_browser(
+        Some(&info),
+        Some(&mut client),
+        Some(&CefString::from(
+            tab_url(name, color, "native child NSView, asked for Chrome style").as_str(),
+        )),
+        Some(&BrowserSettings::default()),
+        None,
+        None,
+    );
+    S.with(|s| s.borrow_mut().open += 1);
+    log(format!(
+        "create native tab {name} at ({},{} {}x{}) -> {ok}",
+        rect.x, rect.y, rect.width, rect.height
+    ));
+}
+
+fn create_overlay_tab(name: &str, color: &str, rect: Rect) {
+    let Some(w) = window() else {
+        log("create_overlay_tab: no window");
+        return;
+    };
+    let mut client = SpikeClient::new(name.to_string());
+    let mut delegate = TabViewDelegate::new();
+    let Some(view) = browser_view_create(
+        Some(&mut client),
+        Some(&CefString::from(
+            tab_url(name, color, "Views overlay BrowserView, asked for Chrome style").as_str(),
+        )),
+        Some(&BrowserSettings::default()),
+        None,
+        None,
+        Some(&mut delegate),
+    ) else {
+        log(format!("FAIL browser_view_create for overlay {name}"));
+        return;
+    };
+    let mut as_view = View::from(&view);
+    let Some(controller) = w.add_overlay_view(Some(&mut as_view), DockingMode::CUSTOM, 1) else {
+        log(format!("FAIL add_overlay_view for {name}"));
+        return;
+    };
+    controller.set_bounds(Some(&rect));
+    controller.set_visible(1);
+    S.with(|s| {
+        let mut s = s.borrow_mut();
+        s.open += 1;
+        s.overlays.push((name.to_string(), controller.clone(), view));
+    });
+    log(format!(
+        "create overlay tab {name} at ({},{} {}x{}) visible={} drawn={}",
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        controller.is_visible(),
+        controller.is_drawn()
+    ));
+}
+
+fn r(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn step_start() {
+    log(format!(
+        "window runtime style requested: {}",
+        if chrome_window() { "CHROME" } else { "ALLOY" }
+    ));
+    log_window("start");
+    create_native_tab("A", "rgb(200,40,40)", r(260, 40, 700, 280));
+    create_overlay_tab("D", "rgb(120,40,170)", r(260, 340, 700, 300));
+    later(3000, step_inspect);
+}
+
+fn step_inspect() {
+    if let Some(a) = tab("A") {
+        if let Some(h) = a.host() {
+            log(format!("A actual runtime style: {}", style_name(h.runtime_style())));
+        }
+        describe("A", nsview(&a));
+    }
+    if let Some((c, v)) = overlay("D") {
+        if let Some(b) = v.browser() {
+            if let Some(h) = b.host() {
+                log(format!("D actual runtime style: {}", style_name(h.runtime_style())));
+            }
+            describe("D nsview", nsview(&b));
+        }
+        let b = c.bounds();
+        log(format!(
+            "D overlay bounds=({},{} {}x{}) visible={} drawn={}",
+            b.x,
+            b.y,
+            b.width,
+            b.height,
+            c.is_visible(),
+            c.is_drawn()
+        ));
+        c.set_bounds(Some(&r(300, 360, 600, 260)));
+        let b = c.bounds();
+        log(format!(
+            "D after set_bounds(300,360 600x260): ({},{} {}x{})",
+            b.x, b.y, b.width, b.height
+        ));
+        c.set_visible(0);
+        log(format!("D after set_visible(0): visible={}", c.is_visible()));
+        c.set_visible(1);
+        log(format!("D after set_visible(1): visible={}", c.is_visible()));
+    }
+    later(2000, step_close_native);
+}
+
+fn step_close_native() {
+    if let Some(a) = tab("A") {
+        log("closing native A with close_browser(1), do_close returns 1, not detached");
+        if let Some(host) = a.host() {
+            host.close_browser(1);
+        }
+    }
+    later(2500, step_close_overlay);
+}
+
+fn step_close_overlay() {
+    log_window("after closing native A");
+    if let Some((_, v)) = overlay("D") {
+        log("closing overlay D with close_browser(1)");
+        if let Some(host) = v.browser().and_then(|b| b.host()) {
+            host.close_browser(1);
+        }
+    }
+    later(2500, step_interactive);
+}
+
+fn ns_window() -> *mut AnyObject {
+    let Some(w) = window() else {
+        return std::ptr::null_mut();
+    };
+    let view: *mut AnyObject = w.window_handle().cast();
+    if view.is_null() {
+        return view;
+    }
+    unsafe { msg_send![&*view, window] }
+}
+
+fn content_height() -> f64 {
+    unsafe {
+        let content: *mut AnyObject = msg_send![&*ns_window(), contentView];
+        let frame: NSRect = msg_send![&*content, frame];
+        frame.size.height
+    }
+}
+
+fn browser_of(name: &str) -> Option<Browser> {
+    if name == "ui" {
+        return S.with(|s| s.borrow().ui.clone()).and_then(|v| v.browser());
+    }
+    tab(name).or_else(|| overlay(name).and_then(|(_, v)| v.browser()))
+}
+
+fn owner_of(view: *mut AnyObject) -> String {
+    if view.is_null() {
+        return "null".into();
+    }
+    let mut views = Vec::new();
+    for name in ["A", "C", "D", "E", "ui"] {
+        if let Some(b) = browser_of(name) {
+            views.push((name, nsview(&b)));
+        }
+    }
+    for (name, tab_view) in views {
+        if tab_view.is_null() {
+            continue;
+        }
+        let inside: bool = unsafe { msg_send![&*view, isDescendantOf: &*tab_view] };
+        if inside {
+            return name.into();
+        }
+    }
+    "views-hierarchy".into()
+}
+
+fn hit(label: &str, x: f64, y: f64) {
+    unsafe {
+        let content: *mut AnyObject = msg_send![&*ns_window(), contentView];
+        let theme: *mut AnyObject = msg_send![&*content, superview];
+        let point = NSPoint::new(x, content_height() - y);
+        let view: *mut AnyObject = msg_send![&*theme, hitTest: point];
+        let class = if view.is_null() {
+            "null".into()
+        } else {
+            class_name(&*view)
+        };
+        log(format!(
+            "hitTest {label} at ({x},{y}) -> {class} owner={}",
+            owner_of(view)
+        ));
+    }
+}
+
+fn first_responder(label: &str) {
+    unsafe {
+        let w = ns_window();
+        let responder: *mut AnyObject = msg_send![&*w, firstResponder];
+        let key: bool = msg_send![&*w, isKeyWindow];
+        let class = if responder.is_null() {
+            "null".into()
+        } else {
+            class_name(&*responder)
+        };
+        log(format!(
+            "{label}: firstResponder={class} owner={} key_window={key}",
+            owner_of(responder)
+        ));
+    }
+}
+
+fn post(event: *mut AnyObject) {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&*app, postEvent: &*event, atStart: false];
+    }
+}
+
+fn click(x: f64, y: f64) {
+    unsafe {
+        let number: isize = msg_send![&*ns_window(), windowNumber];
+        let point = NSPoint::new(x, content_height() - y);
+        for kind in [1usize, 2usize] {
+            let event: *mut AnyObject = msg_send![class!(NSEvent), mouseEventWithType: kind, location: point, modifierFlags: 0usize, timestamp: 0.0f64, windowNumber: number, context: std::ptr::null_mut::<AnyObject>(), eventNumber: 0isize, clickCount: 1isize, pressure: 1.0f32];
+            post(event);
+        }
+    }
+}
+
+fn key(ch: &str, code: u16, cmd: bool) {
+    unsafe {
+        let number: isize = msg_send![&*ns_window(), windowNumber];
+        let chars = NSString::from_str(ch);
+        let flags: usize = if cmd { 1 << 20 } else { 0 };
+        for kind in [10usize, 11usize] {
+            let event: *mut AnyObject = msg_send![class!(NSEvent), keyEventWithType: kind, location: NSPoint::new(0.0, 0.0), modifierFlags: flags, timestamp: 0.0f64, windowNumber: number, context: std::ptr::null_mut::<AnyObject>(), characters: &*chars, charactersIgnoringModifiers: &*chars, isARepeat: false, keyCode: code];
+            post(event);
+        }
+    }
+}
+
+fn readback(name: &str) {
+    if let Some(frame) = browser_of(name).and_then(|b| b.main_frame()) {
+        let js = "document.title='value:['+document.querySelector('input').value+'] page_focus='+document.hasFocus()+' active='+document.activeElement.tagName+' '+Date.now()";
+        frame.execute_java_script(Some(&CefString::from(js)), None, 0);
+    }
+}
+
+fn step_interactive() {
+    log_window("after closing overlay D");
+    create_native_tab("C", "rgb(30,150,70)", r(260, 40, 340, 300));
+    create_overlay_tab("E", "rgb(200,120,20)", r(620, 40, 340, 300));
+    later(3000, probe_start);
+}
+
+fn probe_start() {
+    if let Some(c) = tab("C") {
+        if let Some(h) = c.host() {
+            log(format!("C actual runtime style: {}", style_name(h.runtime_style())));
+        }
+        place(nsview(&c), 260.0, 40.0, 340.0, 300.0);
+        describe("C after place() with y flip", nsview(&c));
+    }
+    match overlay("E") {
+        Some((controller, v)) => {
+            let style = v.browser().and_then(|b| b.host()).map(|h| style_name(h.runtime_style()));
+            log(format!("E actual runtime style: {style:?} overlay visible={} drawn={}", controller.is_visible(), controller.is_drawn()));
+            if let Some(b) = v.browser() {
+                describe("E nsview", nsview(&b));
+            }
+        }
+        None => log("E overlay missing"),
+    }
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+        let _: () = msg_send![&*ns_window(), makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+    }
+    hit("C input", 372.0, 157.0);
+    hit("E input", 732.0, 157.0);
+    hit("UI input", 116.0, 65.0);
+    hit("UI empty area", 100.0, 400.0);
+    first_responder("before clicks");
+    click(372.0, 157.0);
+    key("h", 4, false);
+    key("i", 34, false);
+    later(1000, probe_after_c);
+}
+
+fn probe_after_c() {
+    first_responder("after click in C + typing 'hi'");
+    readback("C");
+    readback("ui");
+    key("a", 0, true);
+    key("c", 8, true);
+    click(116.0, 65.0);
+    key("v", 9, true);
+    later(1000, probe_after_ui);
+}
+
+fn probe_after_ui() {
+    first_responder("after Cmd+A/Cmd+C in C, click UI input, Cmd+V");
+    readback("ui");
+    click(732.0, 157.0);
+    key("o", 31, false);
+    key("k", 40, false);
+    later(1000, probe_after_e);
+}
+
+fn probe_after_e() {
+    first_responder("after click in E + typing 'ok'");
+    readback("E");
+    log_menu();
+    log("SCRIPTED CHECKS DONE, closing the window in 2 s");
+    later(2000, request_quit);
+}
+
+pub fn request_quit() {
+    if let Some(w) = window() {
+        w.close();
+    } else {
+        quit_message_loop();
+    }
+}
+
+wrap_client! {
+    struct SpikeClient { name: String }
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(SpikeLife::new(self.name.clone())) }
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> { Some(SpikeKeys::new(self.name.clone())) }
+        fn focus_handler(&self) -> Option<FocusHandler> { Some(SpikeFocus::new(self.name.clone())) }
+        fn load_handler(&self) -> Option<LoadHandler> { Some(SpikeLoad::new(self.name.clone())) }
+        fn display_handler(&self) -> Option<DisplayHandler> { Some(SpikeDisplay::new(self.name.clone())) }
+    }
+}
+
+wrap_display_handler! {
+    struct SpikeDisplay { name: String }
+    impl DisplayHandler {
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            let title = title.map(|t| t.to_string()).unwrap_or_default();
+            if title.starts_with("value:") {
+                log(format!("{} input {}", self.name, title));
+            }
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct SpikeLife { name: String }
+    impl LifeSpanHandler {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            let Some(browser) = browser else { return };
+            let style = browser.host().map(|h| style_name(h.runtime_style())).unwrap_or("?");
+            describe(&format!("{} on_after_created id={} style={style}", self.name, browser.identifier()), nsview(browser));
+            if self.name != "ui" && overlay(&self.name).is_none() {
+                let entry = (self.name.clone(), browser.clone());
+                S.with(|s| s.borrow_mut().tabs.push(entry));
+            }
+        }
+        fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
+            let result = if self.name == "ui" { 0 } else { 1 };
+            let native = tab(&self.name).is_some();
+            if native {
+                if let Some(browser) = browser {
+                    let view = nsview(browser);
+                    if !view.is_null() {
+                        unsafe { let _: () = msg_send![&*view, removeFromSuperview]; }
+                    }
+                }
+            }
+            log(format!("{} do_close -> {result} (native view removed: {native})", self.name));
+            result
+        }
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            log(format!("{} on_before_close", self.name));
+            let name = self.name.clone();
+            let removed = S.with(|s| {
+                let mut s = s.borrow_mut();
+                s.tabs.retain(|(n, _)| *n != name);
+                s.open = s.open.saturating_sub(1);
+                let index = s.overlays.iter().position(|(n, _, _)| *n == name);
+                index.map(|i| s.overlays.remove(i))
+            });
+            if let Some((_, controller, _)) = removed {
+                controller.destroy();
+                log(format!("{} overlay destroyed", self.name));
+            }
+            maybe_quit();
+        }
+    }
+}
+
+wrap_keyboard_handler! {
+    struct SpikeKeys { name: String }
+    impl KeyboardHandler {
+        fn on_pre_key_event(&self, _browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os: *mut u8, _shortcut: Option<&mut i32>) -> i32 {
+            if let Some(e) = event {
+                if e.type_ == KeyEventType::RAWKEYDOWN || e.type_ == KeyEventType::KEYDOWN {
+                    log(format!("{} key down windows_key_code={} modifiers={} native={}", self.name, e.windows_key_code, e.modifiers, e.native_key_code));
+                }
+            }
+            0
+        }
+    }
+}
+
+wrap_focus_handler! {
+    struct SpikeFocus { name: String }
+    impl FocusHandler {
+        fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+            log(format!("{} got focus", self.name));
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct SpikeLoad { name: String }
+    impl LoadHandler {
+        fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, status: i32) {
+            if frame.is_some_and(|f| f.is_main() != 0) {
+                log(format!("{} load end status={status}", self.name));
+            }
+        }
+    }
+}
+
+wrap_browser_view_delegate! {
+    struct UiDelegate {}
+    impl ViewDelegate {}
+    impl BrowserViewDelegate {
+        fn browser_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
+    }
+}
+
+wrap_browser_view_delegate! {
+    struct TabViewDelegate {}
+    impl ViewDelegate {}
+    impl BrowserViewDelegate {
+        fn browser_runtime_style(&self) -> RuntimeStyle { if chrome_tabs() { RuntimeStyle::CHROME } else { RuntimeStyle::ALLOY } }
+    }
+}
+
+wrap_window_delegate! {
+    struct MainWindow { ui: BrowserView }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size { Size { width: 1000, height: 700 } }
+    }
+    impl PanelDelegate {}
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(window) = window else { return };
+            window.set_title(Some(&CefString::from("Inertial mac spike")));
+            window.set_to_fill_layout();
+            let mut view = View::from(&self.ui);
+            window.add_child_view(Some(&mut view));
+            window.show();
+            let w = window.clone();
+            S.with(|s| s.borrow_mut().window = Some(w));
+            later(800, step_start);
+        }
+        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            log("window destroyed");
+            S.with(|s| {
+                let mut s = s.borrow_mut();
+                s.window = None;
+                s.window_gone = true;
+            });
+            maybe_quit();
+        }
+        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            let (tabs, overlays) = S.with(|s| {
+                let s = s.borrow();
+                (s.tabs.clone(), s.overlays.clone())
+            });
+            log(format!("can_close: closing {} native tabs and {} overlay tabs", tabs.len(), overlays.len()));
+            for (_, browser) in tabs {
+                if let Some(host) = browser.host() { host.close_browser(1); }
+            }
+            for (_, _, view) in overlays {
+                if let Some(host) = view.browser().and_then(|b| b.host()) { host.close_browser(1); }
+            }
+            self.ui.browser().and_then(|b| b.host()).map(|h| h.try_close_browser()).unwrap_or(1)
+        }
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 { 1 }
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 { 1 }
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 { 1 }
+        fn window_runtime_style(&self) -> RuntimeStyle {
+            if chrome_window() { RuntimeStyle::CHROME } else { RuntimeStyle::ALLOY }
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct SpikeProcess;
+    impl BrowserProcessHandler {
+        fn on_context_initialized(&self) {
+            log("context initialized");
+            let mut client = SpikeClient::new("ui".to_string());
+            let mut delegate = UiDelegate::new();
+            let Some(view) = browser_view_create(Some(&mut client), Some(&CefString::from(UI_URL)), Some(&BrowserSettings::default()), None, None, Some(&mut delegate)) else {
+                log("FAIL browser_view_create");
+                quit_message_loop();
+                return;
+            };
+            S.with(|s| {
+                let mut s = s.borrow_mut();
+                s.open += 1;
+                s.ui = Some(view.clone());
+            });
+            let mut delegate = MainWindow::new(view);
+            if window_create_top_level(Some(&mut delegate)).is_none() {
+                log("FAIL window_create_top_level");
+                quit_message_loop();
+            }
+        }
+    }
+}
+
+wrap_app! {
+    struct SpikeApp;
+    impl App {
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> { Some(SpikeProcess::new()) }
+    }
+}
+
+fn main() {
+    LazyLock::force(&START);
+    let args = Args::new();
+    let loader = library_loader::LibraryLoader::new(&std::env::current_exe().unwrap(), false);
+    assert!(loader.load());
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    mac::setup();
+    let mut app = SpikeApp::new();
+    let code = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if code >= 0 {
+        std::process::exit(code);
+    }
+    let cache = std::env::temp_dir().join("inertial-mac-spike");
+    let cache = CefString::from(cache.to_string_lossy().as_ref());
+    let settings = Settings {
+        no_sandbox: 1,
+        root_cache_path: cache.clone(),
+        cache_path: cache,
+        ..Default::default()
+    };
+    if initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    ) != 1
+    {
+        log("FAIL cef initialize");
+        std::process::exit(1);
+    }
+    log("cef initialized");
+    run_message_loop();
+    log("message loop exited");
+    shutdown();
+    log("shutdown done");
+    drop(loader);
+}

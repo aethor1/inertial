@@ -1,0 +1,58 @@
+[spike    824 ms] context initialized
+[spike   1002 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 0 tab rects
+[spike   1086 ms] ui on_after_created id=1 style=ALLOY
+[spike   1106 ms] ui got focus
+[spike   1129 ms] cef initialized
+[spike   1448 ms] ui got focus
+[spike   1699 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 0 tab rects
+[spike   1933 ms] config: window=ALLOY tabs=ALLOY host=child hold=false
+[spike   1950 ms] A on_after_created id=2 style=ALLOY
+[spike   1954 ms] A got focus
+[spike   1956 ms] create tab A at (260,40 340x300)
+[spike   1967 ms] B on_after_created id=3 style=ALLOY
+[spike   1972 ms] B got focus
+[spike   1973 ms] create tab B at (620,40 340x300)
+[spike   1978 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   1979 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   1980 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   1980 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   2444 ms] A load end status=200
+[spike   2444 ms] ui load end status=200
+[spike   2444 ms] B load end status=200
+[spike   4974 ms] ui actual runtime style: Some("ALLOY")
+[spike   4974 ms] A actual runtime style: Some("ALLOY")
+[spike   4974 ms] B actual runtime style: Some("ALLOY")
+[spike   4974 ms] A child bounds=(260,40 340x300) visible=1 drawn=1
+[spike   4974 ms] B child bounds=(620,40 340x300) visible=1 drawn=1
+[spike   4974 ms] NSApp windows: 1
+[spike   4975 ms] A after set_bounds(260,360 340x280): child bounds=(260,360 340x280) visible=1 drawn=1
+[spike   4977 ms] B after hide: child bounds=(620,40 340x300) visible=0 drawn=0
+[spike   4978 ms] B after show: child bounds=(620,40 340x300) visible=1 drawn=1
+[spike   4980 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   4980 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   4981 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   4982 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   6374 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   6375 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   6376 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   6376 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   6382 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   6383 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   6383 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   6384 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668), re-applied 2 tab rects
+[spike   6479 ms] closing B with close_browser(1)
+[spike   6479 ms] B do_close -> 0
+[spike   6479 ms] can_close: closing 2 tabs
+[spike   6479 ms] A do_close -> 0
+[spike   6479 ms] can_close: closing 2 tabs
+[spike   6479 ms] ui do_close -> 0
+[spike   6479 ms] can_close: closing 2 tabs
+[spike   6528 ms] ui on_before_close
+[spike   6531 ms] A on_before_close
+[spike   6531 ms] A removed from window (was detached: false)
+[spike   6532 ms] B on_before_close
+[spike   6532 ms] B removed from window (was detached: false)
+[spike   6533 ms] window destroyed
+[spike   6533 ms] all browsers closed and window gone, quitting message loop
+[spike   6542 ms] message loop exited
+[spike   8815 ms] shutdown done

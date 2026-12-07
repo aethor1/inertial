@@ -1,0 +1,40 @@
+[spike    590 ms] context initialized
+[spike    737 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike    781 ms] ui on_after_created id=1 style=ALLOY
+[spike    794 ms] ui got focus
+[spike    809 ms] cef initialized
+[spike    919 ms] ui got focus
+[spike   1092 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   1132 ms] ui load end status=200
+[spike   1610 ms] config: window=CHROME tabs=CHROME host=overlay hold=false
+[cef ERROR] cef/libcef/browser/views/browser_view_impl.cc:322] Cannot add multiple Chrome style BrowserViews
+[spike   1623 ms] ui got focus
+[spike   1625 ms] create tab A at (260,40 340x300)
+[cef ERROR] cef/libcef/browser/views/browser_view_impl.cc:322] Cannot add multiple Chrome style BrowserViews
+[spike   1633 ms] ui got focus
+[spike   1636 ms] create tab B at (620,40 340x300)
+[spike   1638 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   4637 ms] ui actual runtime style: Some("ALLOY")
+[spike   4637 ms] A actual runtime style: None
+[spike   4637 ms] B actual runtime style: None
+[spike   4637 ms] A overlay bounds=(260,40 340x300) visible=1 drawn=1 view_visible=1
+[spike   4637 ms] B overlay bounds=(620,40 340x300) visible=1 drawn=1 view_visible=1
+[spike   4637 ms] NSApp windows: 3
+[spike   4639 ms] A after set_bounds(260,360 340x280): overlay bounds=(260,360 340x280) visible=1 drawn=1 view_visible=1
+[spike   4642 ms] B after hide: overlay bounds=(620,40 340x300) visible=0 drawn=0 view_visible=1
+[spike   4648 ms] ui got focus
+[spike   4652 ms] B after show: overlay bounds=(620,40 340x300) visible=1 drawn=1 view_visible=1
+[spike   6153 ms] closing B with close_browser(1)
+[spike   8654 ms] after closing B: window valid=1 B=overlay bounds=(620,40 340x300) visible=1 drawn=1 view_visible=1
+[cef ERROR] cef/libcef/browser/views/browser_view_impl.cc:322] Cannot add multiple Chrome style BrowserViews
+[spike   8661 ms] ui got focus
+[spike   8664 ms] create tab C at (620,40 340x300)
+[spike   8679 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike  11164 ms] C actual runtime style: None overlay bounds=(620,40 340x300) visible=1 drawn=1 view_visible=1
+[spike  11164 ms] main menu: 1 items ["spike(0)"]
+[spike  11164 ms] SCRIPTED CHECKS DONE, closing the window in 1 s
+[spike  12166 ms] can_close: closing 3 tabs
+[spike  12167 ms] ui do_close -> 0
+[spike  12167 ms] can_close: closing 3 tabs
+[spike  12286 ms] ui on_before_close
+[spike  12287 ms] window destroyed
