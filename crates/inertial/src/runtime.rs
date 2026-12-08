@@ -2593,6 +2593,13 @@ impl Core {
             }
             match request.cmd.as_str() {
                 "tabs" => return Ok(Some(serde_json::to_value(&self.model.state.tabs).unwrap())),
+                "bookmarks" => return Ok(Some(json!(self.model.state.bookmarks))),
+                "history" => {
+                    let text = args["query"].as_str().unwrap_or("");
+                    let limit = args["limit"].as_u64().unwrap_or(50).min(1000) as usize;
+                    return Ok(Some(json!(self.model.query_history(text, limit))));
+                }
+                "downloads" => return Ok(Some(json!(self.model.downloads))),
                 "state" => return Ok(Some(serde_json::to_value(&self.model.state).unwrap())),
                 "bridge" => {
                     let command = &args["command"];

@@ -1,17 +1,23 @@
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 use clap::Parser;
 use inertial_cli::{execute, protocol, Cli, Config, NOT_RUNNING};
 use serde_json::{json, Value};
-use std::fs::{self, File};
+use std::fs;
+#[cfg(windows)]
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX};
+#[cfg(windows)]
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
@@ -21,6 +27,9 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 const COMMANDS: &[&[&str]] = &[
     &["see"],
     &["tabs"],
+    &["bookmarks"],
+    &["history", "rust"],
+    &["downloads"],
     &["open", "about:blank"],
     &["click", "1"],
     &["type", "1", "hello"],
@@ -53,13 +62,32 @@ impl Fixture {
         fs::write(&token_file, "test-token\n").unwrap();
         Self {
             config: Config {
+                #[cfg(windows)]
                 pipe: format!(r"\\.\pipe\inertial-cli-test-{id}"),
+                #[cfg(not(windows))]
+                pipe: dir.join("agent.sock").to_string_lossy().into_owned(),
                 token_file,
             },
             dir,
         }
     }
 
+    #[cfg(not(windows))]
+    fn server(&self, response: protocol::Response) -> JoinHandle<Value> {
+        let _ = fs::remove_file(&self.config.pipe);
+        let listener = std::os::unix::net::UnixListener::bind(&self.config.pipe).unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request = serde_json::from_str(&line).unwrap();
+            serde_json::to_writer(&mut stream, &response).unwrap();
+            stream.write_all(b"\n").unwrap();
+            request
+        })
+    }
+
+    #[cfg(windows)]
     fn server(&self, response: protocol::Response) -> JoinHandle<Value> {
         let name: Vec<u16> = self.config.pipe.encode_utf16().chain(Some(0)).collect();
         let handle = unsafe {
@@ -150,6 +178,22 @@ fn every_command_uses_the_shared_wire_protocol() {
             json!({"token":"test-token","cmd":"see","maxChars":31,"interactive":true,"tab":"a"}),
         ),
         (
+            &["bookmarks"],
+            json!({"token":"test-token","cmd":"bookmarks"}),
+        ),
+        (
+            &["history"],
+            json!({"token":"test-token","cmd":"history","query":"","limit":50}),
+        ),
+        (
+            &["history", "rust lang", "--limit", "5"],
+            json!({"token":"test-token","cmd":"history","query":"rust lang","limit":5}),
+        ),
+        (
+            &["downloads"],
+            json!({"token":"test-token","cmd":"downloads"}),
+        ),
+        (
             &["open", "https://example.test", "--new-window"],
             json!({"token":"test-token","cmd":"open","url":"https://example.test","newWindow":true}),
         ),
@@ -212,6 +256,28 @@ fn compact_tabs_and_json_output() {
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), tabs);
     let (text, _) = fixture.run(&["open", "about:blank"], json!({"tab":"agent-1"}));
     assert_eq!(text, "agent-1");
+}
+
+#[test]
+fn library_commands_print_one_line_per_entry() {
+    let fixture = Fixture::new();
+    let (text, _) = fixture.run(
+        &["bookmarks"],
+        json!([{"id":"b1","title":"Example","url":"https://example.test","favicon":""}]),
+    );
+    assert_eq!(text, "Example  https://example.test");
+    let (text, _) = fixture.run(
+        &["history"],
+        json!([{"title":"New\nline","url":"https://a.test","time":2},{"title":"","url":"https://b.test","time":1}]),
+    );
+    assert_eq!(text, "New line  https://a.test\n  https://b.test");
+    let (text, _) = fixture.run(
+        &["downloads"],
+        json!([{"id":"d1","url":"https://a.test/f.zip","path":"/tmp/f.zip","name":"f.zip","received":3,"total":3,"state":"complete","time":1}]),
+    );
+    assert_eq!(text, "complete  f.zip  /tmp/f.zip");
+    let (text, _) = fixture.run(&["downloads"], json!([]));
+    assert_eq!(text, "");
 }
 
 #[test]

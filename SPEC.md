@@ -113,6 +113,7 @@ CPU/IO/memory from Win32 (`GetProcessTimes`, `GetProcessMemoryInfo`/`PROCESS_MEM
 - `inertial` CLI (crate `inertial-cli`), output is compact text by default, `--json` for JSON:
   - `inertial see [--tab ID]` → url, title, then readable text of the active (or given) tab, trimmed to `--max-chars` (default 6000); `--interactive` lists clickable/editable elements as `[n] role "label"`.
   - `inertial tabs` → one line per tab `id  workspace  sleep  title  url`.
+  - `inertial bookmarks` → `title  url` per bookmark; `inertial history [QUERY] [--limit 50]` → `title  url` per visit, newest first; `inertial downloads` → `state  name  path` per download. Read-only.
   - `inertial open URL [--new-window]` → creates an agent-owned window in the hidden `Agents` workspace, prints its tab id.
   - `inertial click N | type N "text" | key "Enter" | scroll dy | goto URL | eval JS | wait-for SELECTOR` against a tab (`--tab`).
   - `inertial shot [--tab] [-o file.png]` screenshot on demand only.

@@ -67,6 +67,13 @@ pub enum Command {
         interactive: bool,
     },
     Tabs,
+    Bookmarks,
+    History {
+        query: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+    Downloads,
     Open {
         url: String,
         #[arg(long)]
@@ -211,6 +218,12 @@ impl Cli {
                 json!({"maxChars":max_chars,"interactive":interactive}),
             ),
             Command::Tabs => ("tabs", json!({})),
+            Command::Bookmarks => ("bookmarks", json!({})),
+            Command::History { query, limit } => (
+                "history",
+                json!({"query":query.as_deref().unwrap_or(""),"limit":limit}),
+            ),
+            Command::Downloads => ("downloads", json!({})),
             Command::Open { url, new_window } => {
                 ("open", json!({"url":url,"newWindow":new_window}))
             }
@@ -360,6 +373,25 @@ fn render(cmd: &str, result: &Value) -> Result<String, String> {
                 .map(|tab| {
                     ["id", "workspace", "sleep", "title", "url"]
                         .map(|key| field(tab, key).replace(['\r', '\n'], " "))
+                        .join("  ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        "bookmarks" | "history" | "downloads" => {
+            let keys: &[&str] = match cmd {
+                "bookmarks" => &["title", "url"],
+                "history" => &["title", "url"],
+                _ => &["state", "name", "path"],
+            };
+            Ok(result
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(|row| {
+                    keys.iter()
+                        .map(|key| field(row, key).replace(['\r', '\n'], " "))
+                        .collect::<Vec<_>>()
                         .join("  ")
                 })
                 .collect::<Vec<_>>()
