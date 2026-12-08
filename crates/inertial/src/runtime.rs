@@ -3411,6 +3411,18 @@ wrap_browser_view_delegate! {
     impl ViewDelegate {}
     impl BrowserViewDelegate {
         fn browser_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
+        fn delegate_for_popup_browser_view(&self, _view: Option<&mut BrowserView>, _settings: Option<&BrowserSettings>, _client: Option<&mut Client>, is_devtools: i32) -> Option<BrowserViewDelegate> {
+            (is_devtools == 0 && cfg!(target_os = "macos")).then(ContentDelegate::new)
+        }
+        fn on_popup_browser_view_created(&self, view: Option<&mut BrowserView>, popup: Option<&mut BrowserView>, is_devtools: i32) -> i32 {
+            if is_devtools != 0 || !cfg!(target_os = "macos") { return 0; }
+            let (Some(view), Some(popup)) = (view, popup) else { return 0; };
+            let Some(window) = View::from(&*view).window() else { return 0; };
+            let mut child = View::from(&*popup);
+            child.set_visible(0);
+            window.add_child_view(Some(&mut child));
+            1
+        }
     }
 }
 

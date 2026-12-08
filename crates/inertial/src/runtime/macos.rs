@@ -32,9 +32,8 @@ pub(super) fn create(window: &Window, client: &mut Client, url: &str, rect: &Rec
     true
 }
 
-// shortcut: popups open as plain tabs without window.opener, host them through BrowserViewDelegate::on_popup_browser_view_created when opener-based sign-in flows need it
-pub(super) fn popup_info(_info: &WindowInfo, _parent: &Window, _rect: &Rect) -> Option<WindowInfo> {
-    None
+pub(super) fn popup_info(info: &WindowInfo, _parent: &Window, _rect: &Rect) -> Option<WindowInfo> {
+    Some(info.clone())
 }
 
 pub(super) fn visibility_watcher() -> std::io::Result<VisibilityWatcher> {
