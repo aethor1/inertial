@@ -11,6 +11,7 @@ Progress:
 - Services no longer wait for the first animation frame: with the screen asleep it took 60 s before the agent socket came up; a 1 s timer now covers that case.
 - macOS popups: `window.open` now creates the popup as an Alloy BrowserView hosted as a tab (`on_popup_browser_view_created`), so `window.opener` and `postMessage` work (checked: opener host and a message round trip), which opener-based sign-in flows need. DevTools still get their own window. Mods hot-reload on macOS through an FSEvents stream on the mods folder (150 ms coalescing, like the Windows watcher), with the Windows watcher's test ported. Open question for both platforms: a page that calls `window.close()` leaves its tab behind as discarded instead of closing it.
 - 2b, first item: `inertial bookmarks`, `inertial history [QUERY] [--limit N]` and `inertial downloads` (read-only), checked live. The CLI's pipe tests now also run on macOS against a Unix socket (11 tests), which closes the last open item of 2a.
+- Bench re-run (10 tabs, display awake): Inertial 937 MB / 4.1 % CPU vs Chrome 584 MB / 0.4 %; Chrome itself moved from 878 MB at the first baseline, so not like-for-like. Inertial renderers average about 60 MB against Chrome's 33 MB: next memory target.
 - 2a: done locally. Agent socket server and CLI client, launch forwarding, `application:openURLs:` and the http/https/html declarations in Info.plist, with 6 new tests and smoke coverage.
 
 ## Budgets (the definition of "lean")
