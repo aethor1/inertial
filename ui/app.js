@@ -2711,6 +2711,7 @@ function boot() {
     window.inertial.on("openPanel", (data) => {
       if (data?.panel === "history") openHistory();
       else if (data?.panel === "downloads") openDownloads();
+      else if (data?.panel === "settings" && state) openSettings(state);
     });
     window.inertial.on("power", (power) => {
       lastPower = power || lastPower;

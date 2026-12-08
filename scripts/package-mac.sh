@@ -40,6 +40,7 @@ plist() {
     <key>NSMicrophoneUsageDescription</key><string>Websites you visit can ask to use the microphone.</string>
 $( [ "$helper" = yes ] && echo '    <key>LSUIElement</key><string>1</string>' )
 $( [ "$helper" = no ] && cat <<'TYPES'
+    <key>CFBundleIconFile</key><string>Inertial</string>
     <key>CFBundleURLTypes</key>
     <array><dict>
         <key>CFBundleURLName</key><string>Web site URL</string>
@@ -69,6 +70,7 @@ cp "$target/release/inertial" "$app/Contents/Helpers/inertial"
 plist "$app/Contents/Info.plist" Inertial "$identifier" no
 ditto "$framework" "$app/Contents/Frameworks/Chromium Embedded Framework.framework"
 ditto "$root/ui" "$app/Contents/Resources/ui"
+cp "$root/assets/Inertial.icns" "$app/Contents/Resources/Inertial.icns"
 for kind in "" GPU Renderer Plugin Alerts Aperitif "Aperitif Alerts" "Aperitif GPU" "Aperitif Renderer"; do
     name="Inertial Helper${kind:+ ($kind)}"
     suffix="$(echo "${kind:+.$kind}" | tr '[:upper:] ' '[:lower:]-')"

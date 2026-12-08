@@ -35,6 +35,7 @@ const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static QUIT: OnceLock<fn()> = OnceLock::new();
 static TOGGLE_SIDEBAR: OnceLock<fn()> = OnceLock::new();
+static OPEN_SETTINGS: OnceLock<fn()> = OnceLock::new();
 static OPEN_URLS: OnceLock<fn(Vec<String>)> = OnceLock::new();
 
 pub fn native(window: &cef::Window) -> NativeWindow {
@@ -91,6 +92,13 @@ define_class!(
         unsafe fn toggle_sidebar(&self, _sender: Option<&AnyObject>) {
             if let Some(toggle) = TOGGLE_SIDEBAR.get() {
                 toggle();
+            }
+        }
+
+        #[unsafe(method(openSettings:))]
+        unsafe fn open_settings(&self, _sender: Option<&AnyObject>) {
+            if let Some(open) = OPEN_SETTINGS.get() {
+                open();
             }
         }
 
@@ -152,10 +160,12 @@ impl InertialApplication {
 pub fn setup_app(
     quit: fn(),
     toggle_sidebar: fn(),
+    open_settings: fn(),
     open_urls: fn(Vec<String>),
 ) -> Result<(), String> {
     let _ = QUIT.set(quit);
     let _ = TOGGLE_SIDEBAR.set(toggle_sidebar);
+    let _ = OPEN_SETTINGS.set(open_settings);
     let _ = OPEN_URLS.set(open_urls);
     let _ = InertialApplication::shared_application();
     let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
@@ -209,6 +219,14 @@ unsafe fn install_menu(app: &NSApplication) {
         Some(sel!(orderFrontStandardAboutPanel:)),
         "",
         0,
+    );
+    separator(application);
+    item(
+        application,
+        "Settings\u{2026}",
+        Some(sel!(openSettings:)),
+        ",",
+        COMMAND,
     );
     separator(application);
     item(
