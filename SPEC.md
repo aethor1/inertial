@@ -23,7 +23,7 @@ Windows 11 x64 browser. Rust shell around CEF (Chromium Embedded Framework, Chro
 
 ## Shortcuts (registered at browser level, they beat the page)
 - Ctrl+] next workspace, Ctrl+[ previous workspace (wraps).
-- Ctrl+T new tab, Ctrl+W close, Ctrl+D bookmark or unbookmark the page, Ctrl+Tab / Ctrl+Shift+Tab next/prev tab in workspace, Ctrl+L focus url, Ctrl+Shift+T reopen closed, Ctrl+Alt+C toggle compact mode, Ctrl+Alt+S split with next tab, Shift+Esc task manager, Ctrl+1..9 workspace N.
+- Ctrl+T new tab, Ctrl+W close, Ctrl+D bookmark or unbookmark the page, Ctrl+H history (Cmd+Y on macOS), Ctrl+J downloads (Option+Cmd+L on macOS), Ctrl+Tab / Ctrl+Shift+Tab next/prev tab in workspace, Ctrl+L focus url, Ctrl+Shift+T reopen closed, Ctrl+Alt+C toggle compact mode, Ctrl+Alt+S split with next tab, Shift+Esc task manager, Ctrl+1..9 workspace N.
 
 ## Crates / ownership
 | Path | Owner | What |
@@ -38,9 +38,9 @@ Windows 11 x64 browser. Rust shell around CEF (Chromium Embedded Framework, Chro
 UI → core: `window.inertial.send({cmd, ...args})` (implemented via CEF message router / `cefQuery`).
 Core → UI: `window.inertial.on(event, handler)`; core calls `window.__inertialEmit(event, data)`.
 
-Commands: `tab.new {url?, workspace?}`, `tab.activate {id}`, `tab.close {id}`, `tab.move {id, index, folder?, workspace?}`, `tab.pin {id, pinned}`, `tab.sleep {id}`, `tab.wake {id}`, `nav.go {id, url}`, `nav.back {id}`, `nav.forward {id}`, `nav.reload {id}`, `workspace.switch {id}`, `workspace.next`, `workspace.prev`, `workspace.create {name, icon, theme}`, `workspace.update {id, ...}`, `workspace.delete {id}`, `essential.add {tabId}`, `essential.open {id}`, `essential.remove {id}`, `bookmark.toggle {tabId}`, `bookmark.open {id}`, `bookmark.remove {id}`, `folder.create {name, workspace}`, `folder.update {id, name?, collapsed?}`, `folder.delete {id}`, `split.open {tabIds, layout}`, `split.close`, `split.resize {ratios}`, `glance.open {url}`, `glance.close`, `glance.expand`, `compact.toggle`, `mods.list`, `mods.toggle {file, enabled}`, `settings.set {key, value}`, `agent.toggle {enabled}`, `taskmgr.subscribe {on}`, `taskmgr.kill {pid}`, `ui.layout {sidebarWidth, compact, contentRect}`.
+Commands: `tab.new {url?, workspace?}`, `tab.activate {id}`, `tab.close {id}`, `tab.move {id, index, folder?, workspace?}`, `tab.pin {id, pinned}`, `tab.sleep {id}`, `tab.wake {id}`, `nav.go {id, url}`, `nav.back {id}`, `nav.forward {id}`, `nav.reload {id}`, `workspace.switch {id}`, `workspace.next`, `workspace.prev`, `workspace.create {name, icon, theme}`, `workspace.update {id, ...}`, `workspace.delete {id}`, `essential.add {tabId}`, `essential.open {id}`, `essential.remove {id}`, `bookmark.toggle {tabId}`, `bookmark.open {id}`, `bookmark.remove {id}`, `history.query {text?, limit?}` (returns visits, newest first), `history.remove {url}`, `history.clear`, `downloads.list`, `downloads.cancel {id}`, `downloads.open {id}`, `downloads.show {id}`, `downloads.clear`, `folder.create {name, workspace}`, `folder.update {id, name?, collapsed?}`, `folder.delete {id}`, `split.open {tabIds, layout}`, `split.close`, `split.resize {ratios}`, `glance.open {url}`, `glance.close`, `glance.expand`, `compact.toggle`, `mods.list`, `mods.toggle {file, enabled}`, `settings.set {key, value}`, `agent.toggle {enabled}`, `taskmgr.subscribe {on}`, `taskmgr.kill {pid}`, `ui.layout {sidebarWidth, compact, contentRect}`.
 
-Events: `state` (full State below, sent on every change, debounced 16 ms), `taskmgr` (TaskSnapshot every 1 s while subscribed), `mods` (list of `{file, enabled, css}`), `power` (`{onBattery, batterySaver, percent}`).
+Events: `state` (full State below, sent on every change, debounced 16 ms), `downloads` (list of `{id, url, path, name, received, total, state: "progress"|"complete"|"canceled"|"interrupted", time}`, on state changes and at most every 250 ms during progress), `openPanel` (`{panel: "history"|"downloads"}` from the shortcuts), `taskmgr` (TaskSnapshot every 1 s while subscribed), `mods` (list of `{file, enabled, css}`), `power` (`{onBattery, batterySaver, percent}`).
 
 ```ts
 State = {
@@ -120,7 +120,7 @@ CPU/IO/memory from Win32 (`GetProcessTimes`, `GetProcessMemoryInfo`/`PROCESS_MEM
 - Agent windows never steal focus and are exempt from sleeping while agent-owned.
 
 ## Storage
-`%LOCALAPPDATA%\Inertial\` → `profile\` (CEF cache/cookies/extensions), `session.json` (State minus live fields, written atomically on change, debounced 1 s), `sleep-history.json`, `settings.json`, `agent.token`. `%APPDATA%\Inertial\mods\` for user CSS.
+`%LOCALAPPDATA%\Inertial\` → `profile\` (CEF cache/cookies/extensions), `history.json` (one entry per URL `{url, title, time}`, newest first, at most 5000; http, https and file URLs of non-agent tabs), `downloads.json` (last 200 downloads; files are saved to the user's Downloads folder with ` (n)` suffixes on name clashes), `session.json` (State minus live fields, written atomically on change, debounced 1 s), `sleep-history.json`, `settings.json`, `agent.token`. `%APPDATA%\Inertial\mods\` for user CSS.
 
 ## Startup path (boot speed)
 The mutex and URL-forwarding launch pipe are scoped to the user SID plus a stable FNV-1a 64-bit hash of the canonical, lowercased data directory (`INERTIAL_DATA_DIR`, then `INERTIAL_HOME`, then the default); launches for the same profile forward to its existing window, while different profiles run independently.

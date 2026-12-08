@@ -31,8 +31,30 @@ use self::macos as host;
 use self::windows as host;
 
 const PRIMARY: u32 = if cfg!(target_os = "macos") { 128 } else { 4 };
+const HISTORY_KEY: (i32, u32) = if cfg!(target_os = "macos") {
+    (89, PRIMARY)
+} else {
+    (72, PRIMARY)
+};
+const DOWNLOADS_KEY: (i32, u32) = if cfg!(target_os = "macos") {
+    (76, PRIMARY | 8)
+} else {
+    (74, PRIMARY)
+};
+
+fn panel_shortcut(key: i32, modifiers: u32) -> Option<&'static str> {
+    let held = modifiers & (PRIMARY | 2 | 8);
+    if (key, held) == HISTORY_KEY {
+        Some("history")
+    } else if (key, held) == DOWNLOADS_KEY {
+        Some("downloads")
+    } else {
+        None
+    }
+}
 
 thread_local! { static CORE: RefCell<Option<Core>> = const { RefCell::new(None) }; }
+thread_local! { static DOWNLOAD_CALLBACKS: RefCell<HashMap<u32, DownloadItemCallback>> = RefCell::new(HashMap::new()); }
 static ROUTER: OnceLock<Arc<BrowserSideRouter>> = OnceLock::new();
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static NET: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Default::default);
@@ -650,6 +672,8 @@ struct Core {
     mods: Value,
     browsers: HashMap<i32, Browser>,
     downloads: HashMap<String, HashSet<u32>>,
+    download_ids: HashMap<u32, String>,
+    downloads_emitted: Option<Instant>,
     history: History,
     history_writable: bool,
     history_dirty: bool,
@@ -740,6 +764,8 @@ impl Core {
             mods: Value::Null,
             browsers: HashMap::new(),
             downloads: HashMap::new(),
+            download_ids: HashMap::new(),
+            downloads_emitted: None,
         }
     }
     fn emit_to_frame(&self, frame: &Frame, event: &str, data: &Value) {
@@ -1630,6 +1656,45 @@ impl Core {
                     "extensions": list,
                 }));
             }
+            "history.query" => {
+                let text = value["text"].as_str().unwrap_or("");
+                let limit = value["limit"].as_u64().unwrap_or(300).min(1000) as usize;
+                return Ok(json!(self.model.query_history(text, limit)));
+            }
+            "downloads.list" => {
+                return Ok(json!(self.model.downloads));
+            }
+            "downloads.cancel" => {
+                let id = value["id"].as_str().ok_or("missing id")?;
+                let key = self
+                    .download_ids
+                    .iter()
+                    .find(|(_, ours)| ours.as_str() == id)
+                    .map(|(key, _)| *key)
+                    .ok_or("download is not running")?;
+                DOWNLOAD_CALLBACKS.with(|callbacks| {
+                    if let Some(callback) = callbacks.borrow().get(&key) {
+                        callback.cancel();
+                    }
+                });
+                return Ok(json!({}));
+            }
+            "downloads.open" | "downloads.show" => {
+                let (path, complete) =
+                    self.download_path(value["id"].as_str().ok_or("missing id")?)?;
+                let reveal = cmd == "downloads.show";
+                if (!reveal && !complete) || !path.is_file() {
+                    return Err("download file is not available".into());
+                }
+                platform::open_path(&path, reveal).map_err(|e| e.to_string())?;
+                return Ok(json!({}));
+            }
+            "downloads.clear" => {
+                self.model.command(value)?;
+                self.emit_downloads();
+                self.changed();
+                return Ok(json!({}));
+            }
             "agent.status" => {
                 return Ok(self.emit_agent_status());
             }
@@ -2256,11 +2321,27 @@ impl Core {
             }
             return false;
         }
-        if let Some(tab) = self.model.tab_mut(id) {
-            tab.url = url;
-            return true;
+        let Some(tab) = self.model.tab_mut(id) else {
+            return false;
+        };
+        tab.url = url.clone();
+        if !self.model.agent_owned.contains(id) {
+            self.model.record_visit(&url, "");
         }
-        false
+        true
+    }
+    fn emit_downloads(&mut self) {
+        self.downloads_emitted = Some(Instant::now());
+        self.emit("downloads", &json!(self.model.downloads));
+    }
+    fn download_path(&self, id: &str) -> Result<(PathBuf, bool), String> {
+        let download = self
+            .model
+            .downloads
+            .iter()
+            .find(|d| d.id == id)
+            .ok_or("unknown download")?;
+        Ok((PathBuf::from(&download.path), download.state == "complete"))
     }
     fn focus_split_tab(&mut self, id: &str) -> bool {
         if self.model.agent_owned.contains(id) {
@@ -2659,6 +2740,10 @@ impl Core {
         let shift = modifiers & 2 != 0;
         let alt = modifiers & 8 != 0;
         let active = self.model.state.active_tab.clone().unwrap_or_default();
+        if let Some(panel) = panel_shortcut(key, modifiers) {
+            self.emit("openPanel", &json!({ "panel": panel }));
+            return;
+        }
         let command = match key {
             27 if shift => json!({"cmd":"tab.new","url":"inertial://taskmanager"}),
             27 if self.model.state.glance.is_some() => json!({"cmd":"glance.close"}),
@@ -3408,14 +3493,51 @@ wrap_download_handler! {
     struct Downloads { id: String }
     impl DownloadHandler {
         fn can_download(&self, _browser: Option<&mut Browser>, _url: Option<&CefString>, _method: Option<&CefString>) -> i32 { (self.id != "ui") as i32 }
-        fn on_before_download(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, _name: Option<&CefString>, _callback: Option<&mut BeforeDownloadCallback>) -> i32 {
+        fn on_before_download(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, name: Option<&CefString>, callback: Option<&mut BeforeDownloadCallback>) -> i32 {
             if let Some(item) = item { track_download(&self.id, browser, item); }
-            0
+            let (Some(callback), Some(name)) = (callback, name) else { return 0; };
+            let dir = platform::downloads_dir();
+            if std::fs::create_dir_all(&dir).is_err() { return 0; }
+            let path = download_target(&dir, &name.to_string());
+            callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
+            1
         }
-        fn on_download_updated(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, _callback: Option<&mut DownloadItemCallback>) {
-            if let Some(item) = item { track_download(&self.id, browser, item); }
+        fn on_download_updated(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, callback: Option<&mut DownloadItemCallback>) {
+            if let Some(item) = item {
+                let key = item.id();
+                DOWNLOAD_CALLBACKS.with(|callbacks| {
+                    let mut callbacks = callbacks.borrow_mut();
+                    match callback {
+                        Some(callback) if item.is_in_progress() != 0 => { callbacks.insert(key, callback.clone()); }
+                        _ => { callbacks.remove(&key); }
+                    }
+                });
+                track_download(&self.id, browser, item);
+            }
         }
     }
+}
+
+fn download_target(dir: &Path, suggested: &str) -> PathBuf {
+    let name = Path::new(suggested)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("download");
+    let base = Path::new(name);
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let extension = base
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let mut candidate = dir.join(name);
+    let mut n = 1;
+    while candidate.exists() {
+        candidate = dir.join(format!("{stem} ({n}){extension}"));
+        n += 1;
+    }
+    candidate
 }
 
 fn track_download(id: &str, browser: Option<&mut Browser>, item: &DownloadItem) {
@@ -3423,7 +3545,56 @@ fn track_download(id: &str, browser: Option<&mut Browser>, item: &DownloadItem) 
     let identifier = browser.map(|browser| browser.identifier());
     let download = item.id();
     let active = item.is_in_progress() != 0;
+    let path = CefString::from(&item.full_path()).to_string();
+    let name = Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| CefString::from(&item.suggested_file_name()).to_string());
+    let entry = crate::model::Download {
+        id: String::new(),
+        url: CefString::from(&item.url()).to_string(),
+        path,
+        name,
+        received: item.received_bytes(),
+        total: item.total_bytes(),
+        state: if item.is_complete() != 0 {
+            "complete"
+        } else if item.is_canceled() != 0 {
+            "canceled"
+        } else if item.is_interrupted() != 0 {
+            "interrupted"
+        } else {
+            "progress"
+        }
+        .into(),
+        time: crate::model::now_ms(),
+    };
     later(0, move |core| {
+        let ours = core
+            .download_ids
+            .entry(download)
+            .or_insert_with(|| crate::model::id("download"))
+            .clone();
+        let time = core
+            .model
+            .downloads
+            .iter()
+            .find(|d| d.id == ours)
+            .map_or(entry.time, |d| d.time);
+        let changed = core.model.upsert_download(crate::model::Download {
+            id: ours,
+            time,
+            ..entry
+        });
+        if changed {
+            core.emit_downloads();
+            core.changed();
+        } else if core
+            .downloads_emitted
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+        {
+            core.emit_downloads();
+        }
         if !core.current_browser(&id, identifier) || core.model.tab(&id).is_none() {
             return;
         }
@@ -3759,7 +3930,11 @@ wrap_display_handler! {
                 if !core.current_browser(&id, identifier) { return; }
                 if core.sleeping_placeholders.contains(&id) || core.error_tabs.contains(&id) { return; }
                 if id == "glance" { if let Some(glance) = &mut core.model.state.glance { glance.title = title; } }
-                else if let Some(tab) = core.model.tab_mut(&id) { tab.title = title; }
+                else if let Some(tab) = core.model.tab_mut(&id) {
+                    tab.title = title.clone();
+                    let url = tab.url.clone();
+                    if !core.model.agent_owned.contains(&id) { core.model.update_visit_title(&url, &title); }
+                }
                 core.changed();
             });
         }
@@ -3858,7 +4033,7 @@ wrap_keyboard_handler! {
             let Some(event) = event else { return 0; };
             if event.type_ != KeyEventType::RAWKEYDOWN && event.type_ != KeyEventType::KEYDOWN { return 0; }
             let key = event.windows_key_code; let modifiers = event.modifiers;
-            let handled = (modifiers & PRIMARY != 0 && matches!(key, 49..=57 | 68 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 4 != 0 && key == 9) || (modifiers & (PRIMARY | 8) == PRIMARY | 8 && matches!(key, 67 | 83)) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
+            let handled = (modifiers & PRIMARY != 0 && matches!(key, 49..=57 | 68 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 4 != 0 && key == 9) || panel_shortcut(key, modifiers).is_some() || (modifiers & (PRIMARY | 8) == PRIMARY | 8 && matches!(key, 67 | 83)) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
             if !handled { return 0; }
             if let Some(shortcut) = shortcut { *shortcut = 1; }
             let id = self.id.clone();
@@ -4060,6 +4235,40 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_targets_stay_in_the_folder_and_get_unique_names() {
+        let dir = std::env::temp_dir().join(format!("inertial-downloads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(download_target(&dir, "report.pdf"), dir.join("report.pdf"));
+        std::fs::write(dir.join("report.pdf"), b"x").unwrap();
+        std::fs::write(dir.join("report (1).pdf"), b"x").unwrap();
+        assert_eq!(
+            download_target(&dir, "report.pdf"),
+            dir.join("report (2).pdf")
+        );
+        assert_eq!(
+            download_target(&dir, "../../escape.txt"),
+            dir.join("escape.txt")
+        );
+        assert_eq!(download_target(&dir, ""), dir.join("download"));
+        assert_eq!(download_target(&dir, ".."), dir.join("download"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn panel_shortcuts_follow_each_platform() {
+        assert_eq!(
+            panel_shortcut(HISTORY_KEY.0, HISTORY_KEY.1),
+            Some("history")
+        );
+        assert_eq!(
+            panel_shortcut(DOWNLOADS_KEY.0, DOWNLOADS_KEY.1),
+            Some("downloads")
+        );
+        assert_eq!(panel_shortcut(HISTORY_KEY.0, HISTORY_KEY.1 | 2), None);
+        assert_eq!(panel_shortcut(76, PRIMARY), None);
+    }
 
     #[test]
     fn session_save_has_a_maximum_delay_under_continuous_changes() {

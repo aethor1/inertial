@@ -1552,6 +1552,13 @@ body.compact .sidebar-resizer {
   fill: currentColor;
 }
 
+.download-progress {
+  width: 100%;
+  height: 4px;
+  margin-top: 4px;
+  accent-color: var(--accent);
+}
+
 .bookmark-open {
   display: flex;
   align-items: center;

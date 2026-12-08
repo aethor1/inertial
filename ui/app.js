@@ -6,11 +6,14 @@ import {
   initPanels,
   isOverlayOpen,
   openBookmarks,
+  openDownloads,
+  openHistory,
   openMods,
   openPalette,
   openPromptDialog,
   openSettings,
   openWorkspaceDialog,
+  syncPanelsDownloads,
   syncPanelsMods,
   syncPanelsState
 } from "./panels.js";
@@ -109,8 +112,9 @@ const el = {
 
 function send(msg) {
   if (window.inertial && typeof window.inertial.send === "function") {
-    window.inertial.send(msg);
+    return window.inertial.send(msg);
   }
+  return Promise.resolve(null);
 }
 
 function activeWorkspaceObj() {
@@ -2318,7 +2322,19 @@ function wireEvents() {
 
   el.btnSettings.addEventListener("click", () => openSettings(state));
   el.btnMods.addEventListener("click", () => openMods(modsList));
-  el.btnBookmarks.addEventListener("click", () => openBookmarks());
+  el.btnBookmarks.addEventListener("click", () => {
+    const rect = el.btnBookmarks.getBoundingClientRect();
+    openMenu(
+      [
+        { label: "Bookmarks", icon: "book", action: () => openBookmarks() },
+        { label: "History", icon: "history", shortcut: IS_MAC ? "Ctrl+Y" : "Ctrl+H", action: () => openHistory() },
+        { label: "Downloads", icon: "download", shortcut: IS_MAC ? "Ctrl+Alt+L" : "Ctrl+J", action: () => openDownloads() }
+      ],
+      rect.left,
+      rect.top - 112,
+      el.btnBookmarks
+    );
+  });
   el.btnBookmark.addEventListener("click", () => {
     if (state?.activeTab) send({ cmd: "bookmark.toggle", tabId: state.activeTab });
   });
@@ -2608,6 +2624,14 @@ function boot() {
     });
     window.inertial.on("mods", (mods) => {
       applyMods(mods);
+    });
+    window.inertial.on("downloads", (downloads) => {
+      syncPanelsDownloads(downloads);
+      el.btnBookmarks.classList.toggle("active", (downloads || []).some((d) => d.state === "progress"));
+    });
+    window.inertial.on("openPanel", (data) => {
+      if (data?.panel === "history") openHistory();
+      else if (data?.panel === "downloads") openDownloads();
     });
     window.inertial.on("power", (power) => {
       lastPower = power || lastPower;

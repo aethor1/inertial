@@ -2,6 +2,7 @@ use inertial_sleep::SleepState;
 use serde::{de::DeserializeOwned, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
+    cell::Cell,
     collections::HashSet,
     fs,
     io::{self, Write},
@@ -48,6 +49,28 @@ pub struct Essential {
 }
 
 pub type Bookmark = Essential;
+
+const HISTORY_LIMIT: usize = 5000;
+const DOWNLOAD_LIMIT: usize = 200;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Visit {
+    pub url: String,
+    pub title: String,
+    pub time: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Download {
+    pub id: String,
+    pub url: String,
+    pub path: String,
+    pub name: String,
+    pub received: i64,
+    pub total: i64,
+    pub state: String,
+    pub time: u64,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Folder {
@@ -133,6 +156,12 @@ pub struct Model {
     pub capturing: HashSet<String>,
     pub unsaved: HashSet<String>,
     pub downloading: HashSet<String>,
+    pub history: Vec<Visit>,
+    pub downloads: Vec<Download>,
+    history_dirty: Cell<bool>,
+    downloads_dirty: Cell<bool>,
+    history_writable: bool,
+    downloads_writable: bool,
     pub closed: Vec<Tab>,
     session_writable: bool,
     settings_writable: bool,
@@ -145,7 +174,17 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn id(prefix: &str) -> String {
+fn load_list<T: DeserializeOwned>(path: &Path) -> (Vec<T>, bool) {
+    match load_json::<Vec<T>>(path) {
+        Ok(list) => (list.unwrap_or_default(), true),
+        Err(error) => {
+            eprintln!("load {}: {error}", path.display());
+            (vec![], false)
+        }
+    }
+}
+
+pub(crate) fn id(prefix: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
         "{prefix}-{:x}-{:x}",
@@ -281,6 +320,12 @@ impl Default for Model {
             capturing: HashSet::new(),
             unsaved: HashSet::new(),
             downloading: HashSet::new(),
+            history: vec![],
+            downloads: vec![],
+            history_dirty: Cell::new(false),
+            downloads_dirty: Cell::new(false),
+            history_writable: true,
+            downloads_writable: true,
             closed: vec![],
             session_writable: true,
             settings_writable: true,
@@ -318,6 +363,12 @@ impl Model {
                 capturing: HashSet::new(),
                 unsaved: HashSet::new(),
                 downloading: HashSet::new(),
+                history: vec![],
+                downloads: vec![],
+                history_dirty: Cell::new(false),
+                downloads_dirty: Cell::new(false),
+                history_writable: true,
+                downloads_writable: true,
                 closed: vec![],
                 session_writable: true,
                 settings_writable: false,
@@ -325,6 +376,13 @@ impl Model {
             .unwrap_or_default();
         model.session_writable = session_writable;
         model.settings_writable = false;
+        (model.history, model.history_writable) = load_list(&dir.join("history.json"));
+        (model.downloads, model.downloads_writable) = load_list(&dir.join("downloads.json"));
+        for download in &mut model.downloads {
+            if download.state == "progress" {
+                download.state = "interrupted".into();
+            }
+        }
         model.ensure_agents();
         if !model
             .state
@@ -437,12 +495,81 @@ impl Model {
         value["split"] = Value::Null;
         value["glance"] = Value::Null;
         atomic_json(&dir.join("session.json"), &value)?;
+        if self.history_writable && self.history_dirty.replace(false) {
+            atomic_json(&dir.join("history.json"), &json!(self.history))?;
+        }
+        if self.downloads_writable && self.downloads_dirty.replace(false) {
+            atomic_json(&dir.join("downloads.json"), &json!(self.downloads))?;
+        }
         if self.settings_writable {
             let mut settings = self.state.settings.clone();
             settings["agentEnabled"] = json!(self.state.agent_enabled);
             atomic_json(&dir.join("settings.json"), &settings)?;
         }
         Ok(())
+    }
+
+    pub fn record_visit(&mut self, url: &str, title: &str) {
+        if !["http://", "https://", "file://"]
+            .iter()
+            .any(|scheme| url.starts_with(scheme))
+        {
+            return;
+        }
+        self.history.retain(|visit| visit.url != url);
+        self.history.insert(
+            0,
+            Visit {
+                url: url.into(),
+                title: title.into(),
+                time: now_ms(),
+            },
+        );
+        self.history.truncate(HISTORY_LIMIT);
+        self.history_dirty.set(true);
+    }
+
+    pub fn update_visit_title(&mut self, url: &str, title: &str) {
+        if let Some(visit) = self
+            .history
+            .first_mut()
+            .filter(|visit| visit.url == url && visit.title != title)
+        {
+            visit.title = title.into();
+            self.history_dirty.set(true);
+        }
+    }
+
+    pub fn query_history(&self, text: &str, limit: usize) -> Vec<&Visit> {
+        let text = text.to_lowercase();
+        self.history
+            .iter()
+            .filter(|visit| {
+                text.is_empty()
+                    || visit.url.to_lowercase().contains(&text)
+                    || visit.title.to_lowercase().contains(&text)
+            })
+            .take(limit)
+            .collect()
+    }
+
+    pub fn upsert_download(&mut self, download: Download) -> bool {
+        let changed = match self.downloads.iter_mut().find(|d| d.id == download.id) {
+            Some(existing) => {
+                let changed = existing.state != download.state;
+                *existing = download;
+                changed
+            }
+            None => {
+                self.downloads.insert(0, download);
+                self.downloads.truncate(DOWNLOAD_LIMIT);
+                true
+            }
+        };
+        if changed {
+            self.downloads_dirty.set(true);
+        }
+        changed
     }
 
     pub fn tab(&self, id: &str) -> Option<&Tab> {
@@ -894,6 +1021,19 @@ impl Model {
                     self.switch_workspace(&target)?;
                 }
             }
+            "history.remove" => {
+                let url = string(request, "url")?;
+                self.history.retain(|visit| visit.url != url);
+                self.history_dirty.set(true);
+            }
+            "history.clear" => {
+                self.history.clear();
+                self.history_dirty.set(true);
+            }
+            "downloads.clear" => {
+                self.downloads.retain(|d| d.state == "progress");
+                self.downloads_dirty.set(true);
+            }
             "essential.add" => {
                 let tab = self.tab(string(request, "tabId")?).ok_or("unknown tab")?;
                 if !self.state.essentials.iter().any(|e| e.url == tab.url) {
@@ -1204,6 +1344,55 @@ mod tests {
         assert!(model.agent_owned.contains(&child));
         assert_eq!(model.tab(&child).unwrap().workspace, AGENTS);
         assert_eq!(model.state.active_tab, active);
+    }
+
+    #[test]
+    fn history_keeps_one_recent_entry_per_url() {
+        let mut model = Model::default();
+        model.record_visit("https://a.example/", "");
+        model.record_visit("inertial://newtab", "New Tab");
+        model.record_visit("https://b.example/", "B");
+        model.update_visit_title("https://b.example/", "Bee");
+        model.record_visit("https://a.example/", "");
+        model.update_visit_title("https://b.example/", "ignored, not latest");
+        let urls: Vec<_> = model.history.iter().map(|v| v.url.as_str()).collect();
+        assert_eq!(urls, ["https://a.example/", "https://b.example/"]);
+        assert_eq!(model.history[1].title, "Bee");
+        assert_eq!(model.query_history("BEE", 10).len(), 1);
+        assert_eq!(model.query_history("", 1).len(), 1);
+        model
+            .command(&json!({"cmd":"history.remove","url":"https://a.example/"}))
+            .unwrap();
+        assert_eq!(model.history.len(), 1);
+        model.command(&json!({"cmd":"history.clear"})).unwrap();
+        assert!(model.history.is_empty());
+    }
+
+    #[test]
+    fn downloads_report_state_changes_and_resume_as_interrupted() {
+        let mut model = Model::default();
+        let download = |state: &str, received| Download {
+            id: "download-1".into(),
+            url: "https://example.com/a.zip".into(),
+            path: "/tmp/a.zip".into(),
+            name: "a.zip".into(),
+            received,
+            total: 10,
+            state: state.into(),
+            time: 1,
+        };
+        assert!(model.upsert_download(download("progress", 1)));
+        assert!(!model.upsert_download(download("progress", 5)));
+        assert_eq!(model.downloads[0].received, 5);
+        let dir =
+            std::env::temp_dir().join(format!("inertial-model-downloads-{}", std::process::id()));
+        model.save(&dir).unwrap();
+        let loaded = Model::load(&dir);
+        assert_eq!(loaded.downloads[0].state, "interrupted");
+        assert!(model.upsert_download(download("complete", 10)));
+        model.command(&json!({"cmd":"downloads.clear"})).unwrap();
+        assert!(model.downloads.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
