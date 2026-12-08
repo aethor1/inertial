@@ -178,6 +178,9 @@ export function openPalette(state, initialQuery = "", options = {}) {
 
   let selectedIndex = 0;
   let items = [];
+  let history = { query: "", visits: [] };
+  let historyRequest = 0;
+  let historyTimer = 0;
 
   const workspaceMap = new Map((state?.workspaces || []).map((w) => [w.id, w]));
 
@@ -344,6 +347,31 @@ export function openPalette(state, initialQuery = "", options = {}) {
       });
     }
 
+    const prefix = history.query.toLowerCase();
+    if (ql && prefix && ql.includes(prefix)) {
+      const shown = new Set(out.map((item) => item.subtitle));
+      for (const v of history.visits) {
+        if (out.length >= MAX_PALETTE_ITEMS) break;
+        if (shown.has(v.url)) continue;
+        if (!(v.title || "").toLowerCase().includes(ql) && !(v.url || "").toLowerCase().includes(ql)) continue;
+        shown.add(v.url);
+        out.push({
+          kind: "history",
+          icon: "history",
+          title: v.title || v.url,
+          subtitle: v.url,
+          badge: "History",
+          run: () => {
+            if (isNewTabMode || !lastState?.activeTab) {
+              sendFn({ cmd: "tab.new", url: v.url, workspace: lastState?.activeWorkspace });
+            } else {
+              sendFn({ cmd: "nav.go", id: lastState.activeTab, url: v.url });
+            }
+          }
+        });
+      }
+    }
+
     const cmds = buildCommands().filter((c) => {
       if (!ql) return true;
       return c.title.toLowerCase().includes(ql) || c.subtitle.toLowerCase().includes(ql);
@@ -451,9 +479,23 @@ export function openPalette(state, initialQuery = "", options = {}) {
     }
   };
 
+  const refreshHistory = () => {
+    clearTimeout(historyTimer);
+    const q = input.value.trim();
+    if (!q) return;
+    historyTimer = setTimeout(async () => {
+      const mine = ++historyRequest;
+      const visits = await sendFn({ cmd: "history.query", text: q, limit: 8 });
+      if (mine !== historyRequest || !dialog.isConnected) return;
+      history = { query: q, visits: Array.isArray(visits) ? visits : [] };
+      renderList();
+    }, 120);
+  };
+
   input.addEventListener("input", () => {
     selectedIndex = 0;
     renderList();
+    refreshHistory();
   });
 
   dialog.addEventListener("keydown", (ev) => {
@@ -492,6 +534,7 @@ export function openPalette(state, initialQuery = "", options = {}) {
   });
 
   renderList();
+  refreshHistory();
   input.focus();
   input.select();
 }
