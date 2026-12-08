@@ -46,7 +46,7 @@ const DOWNLOADS_KEY: (i32, u32) = if cfg!(target_os = "macos") {
 fn page_key(key: i32, modifiers: u32) -> bool {
     PAGE_KEYS
         && modifiers & PRIMARY != 0
-        && (matches!(key, 48 | 80 | 96 | 107 | 109 | 187 | 189)
+        && (matches!(key, 48 | 70 | 71 | 80 | 96 | 107 | 109 | 187 | 189)
             || (key == 73 && modifiers & 8 != 0))
 }
 
@@ -1852,7 +1852,7 @@ impl Core {
                     }
                 }
             }
-            "tab.mute" | "tab.zoom" | "tab.print" | "tab.devtools" => {
+            "tab.mute" | "tab.zoom" | "tab.print" | "tab.devtools" | "tab.find" => {
                 let host = self
                     .browser(&id)
                     .and_then(|browser| browser.host())
@@ -1870,6 +1870,15 @@ impl Core {
                         _ => ZoomCommand::RESET,
                     }),
                     "tab.print" => host.print(),
+                    "tab.find" => match value["text"].as_str().filter(|text| !text.is_empty()) {
+                        Some(text) => host.find(
+                            Some(&CefString::from(text)),
+                            value["forward"].as_bool().unwrap_or(true) as i32,
+                            0,
+                            value["next"].as_bool().unwrap_or(false) as i32,
+                        ),
+                        None => host.stop_finding(1),
+                    },
                     _ if host.has_dev_tools() != 0 => host.close_dev_tools(),
                     _ => host.show_dev_tools(None, None, None, None),
                 }
@@ -2765,6 +2774,16 @@ impl Core {
             Ok(None) => {}
         }
     }
+    fn focus_ui(&self) {
+        if let Some(host) = self
+            .ui
+            .as_ref()
+            .and_then(|v| v.browser())
+            .and_then(|b| b.host())
+        {
+            host.set_focus(1);
+        }
+    }
     fn shortcut(&mut self, key: i32, modifiers: u32) {
         let ctrl = modifiers & PRIMARY != 0;
         let shift = modifiers & 2 != 0;
@@ -2776,6 +2795,15 @@ impl Core {
         }
         let command = match key {
             27 if shift => json!({"cmd":"tab.new","url":"inertial://taskmanager"}),
+            70 if PAGE_KEYS && ctrl => {
+                self.focus_ui();
+                self.emit("find", &json!({}));
+                return;
+            }
+            71 if PAGE_KEYS && ctrl => {
+                self.emit("find", &json!({"next": true, "forward": !shift}));
+                return;
+            }
             80 if PAGE_KEYS && ctrl => json!({"cmd":"tab.print","id":active}),
             73 if PAGE_KEYS && ctrl && alt => json!({"cmd":"tab.devtools","id":active}),
             107 | 187 if PAGE_KEYS && ctrl => json!({"cmd":"tab.zoom","id":active,"dir":"in"}),
@@ -2794,14 +2822,7 @@ impl Core {
             87 if ctrl => json!({"cmd":"tab.close","id":active}),
             68 if ctrl => json!({"cmd":"bookmark.toggle","tabId":active}),
             76 if ctrl => {
-                if let Some(host) = self
-                    .ui
-                    .as_ref()
-                    .and_then(|v| v.browser())
-                    .and_then(|b| b.host())
-                {
-                    host.set_focus(1);
-                }
+                self.focus_ui();
                 self.emit("focusUrl", &json!({}));
                 return;
             }
@@ -3474,6 +3495,7 @@ wrap_client! {
         fn keyboard_handler(&self) -> Option<KeyboardHandler> { (self.id != "external").then(|| Keyboard::new(self.id.clone())) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(Navigation::new(self.id.clone())) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(Downloads::new(self.id.clone())) }
+        fn find_handler(&self) -> Option<FindHandler> { Some(Finder::new(self.id.clone())) }
         fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, process: ProcessId, message: Option<&mut ProcessMessage>) -> i32 {
             if message.as_ref().is_some_and(|message| CefString::from(&message.name()).to_string() == "inertial.frame.closed") {
                 let identifier = browser.as_deref().map(|browser| browser.identifier());
@@ -3958,6 +3980,17 @@ wrap_load_handler! {
     }
 }
 
+wrap_find_handler! {
+    struct Finder { id: String }
+    impl FindHandler {
+        fn on_find_result(&self, _browser: Option<&mut Browser>, _identifier: i32, count: i32, _rect: Option<&Rect>, active: i32, final_update: i32) {
+            if final_update == 0 { return; }
+            let id = self.id.clone();
+            later(0, move |core| core.emit("findResult", &json!({"id": id, "count": count, "active": active})));
+        }
+    }
+}
+
 wrap_display_handler! {
     struct Display { id: String }
     impl DisplayHandler {
@@ -4324,6 +4357,8 @@ mod tests {
         assert_eq!(page_key(187, PRIMARY | 2), mac);
         assert_eq!(page_key(73, PRIMARY | 8), mac);
         assert!(!page_key(73, PRIMARY));
+        assert_eq!(page_key(70, PRIMARY), mac);
+        assert_eq!(page_key(71, PRIMARY | 2), mac);
         assert!(!page_key(80, 0));
         assert!(!page_key(49, PRIMARY));
     }

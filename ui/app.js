@@ -2620,16 +2620,85 @@ function wireEvents() {
   });
 }
 
+let findTabId = null;
+
+function findEls() {
+  return {
+    bar: document.getElementById("find-bar"),
+    input: document.getElementById("find-input"),
+    count: document.getElementById("find-count")
+  };
+}
+
+function runFind(next, forward = true) {
+  const { input, count } = findEls();
+  if (findTabId && findTabId !== state?.activeTab) send({ cmd: "tab.find", id: findTabId, text: "" });
+  findTabId = state?.activeTab || null;
+  if (!findTabId) return;
+  if (!input.value) count.textContent = "";
+  send({ cmd: "tab.find", id: findTabId, text: input.value, forward, next });
+}
+
+function openFind(data) {
+  const { bar, input } = findEls();
+  if (data?.next && !bar.hidden && input.value) {
+    runFind(true, data.forward !== false);
+    return;
+  }
+  bar.hidden = false;
+  input.focus();
+  input.select();
+  if (input.value) runFind(false);
+}
+
+function closeFind() {
+  const { bar, count } = findEls();
+  if (bar.hidden) return;
+  bar.hidden = true;
+  count.textContent = "";
+  if (findTabId) send({ cmd: "tab.find", id: findTabId, text: "" });
+  findTabId = null;
+}
+
+function initFind() {
+  const { input, count } = findEls();
+  document.getElementById("find-prev").appendChild(createIcon("chevronDown"));
+  document.getElementById("find-next").appendChild(createIcon("chevronDown"));
+  document.getElementById("find-close").appendChild(createIcon("close"));
+  input.addEventListener("input", () => runFind(false));
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      runFind(true, !ev.shiftKey);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeFind();
+    }
+  });
+  document.getElementById("find-prev").addEventListener("click", () => runFind(true, false));
+  document.getElementById("find-next").addEventListener("click", () => runFind(true, true));
+  document.getElementById("find-close").addEventListener("click", closeFind);
+  if (window.inertial && typeof window.inertial.on === "function") {
+    window.inertial.on("find", openFind);
+    window.inertial.on("findResult", (result) => {
+      if (!result || result.id !== findTabId || !input.value) return;
+      count.textContent = result.count ? `${result.active}/${result.count}` : "No matches";
+    });
+  }
+}
+
 function boot() {
   ensureThemeStyleEl();
   renderStaticIcons();
   initTabSections();
   initPanels(send, { splitWithNext: openSplitWithLayout });
+  initFind();
   wireEvents();
 
   if (window.inertial && typeof window.inertial.on === "function") {
     window.inertial.on("state", (nextState) => {
       state = nextState;
+      if (findTabId && state.activeTab !== findTabId) closeFind();
       render();
     });
     window.inertial.on("mods", (mods) => {

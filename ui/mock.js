@@ -1128,6 +1128,22 @@
         break;
       }
 
+      case "tab.mute": {
+        const tab = findTab(msg.id);
+        if (!tab) return;
+        tab.muted = !tab.muted;
+        scheduleStateEmit();
+        break;
+      }
+
+      case "tab.find": {
+        const found = msg.text ? 3 : 0;
+        setTimeout(function () {
+          window.__inertialEmit("findResult", { id: msg.id, count: found, active: found ? 1 : 0 });
+        }, 0);
+        break;
+      }
+
       case "tab.pin": {
         const tab = findTab(msg.id);
         if (!tab) return;

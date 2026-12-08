@@ -32,6 +32,13 @@
           <span id="url-bar-icon" class="url-bar-icon"></span>
           <span id="url-bar-text" class="url-bar-text">Search or enter URL</span>
         </button>
+        <div id="find-bar" class="find-bar" role="search" hidden>
+          <input id="find-input" class="find-input" type="text" placeholder="Find in page" aria-label="Find in page" spellcheck="false" autocomplete="off">
+          <span id="find-count" class="find-count" aria-live="polite"></span>
+          <button id="find-prev" type="button" class="icon-btn find-btn" aria-label="Previous match" title="Previous match (Shift+Enter)"></button>
+          <button id="find-next" type="button" class="icon-btn find-btn" aria-label="Next match" title="Next match (Enter)"></button>
+          <button id="find-close" type="button" class="icon-btn find-btn" aria-label="Close find" title="Close (Esc)"></button>
+        </div>
       </div>
 
       <section id="essentials-section" class="essentials-grid" aria-label="Essentials"></section>
