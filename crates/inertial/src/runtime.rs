@@ -31,6 +31,7 @@ use self::macos as host;
 use self::windows as host;
 
 const PRIMARY: u32 = if cfg!(target_os = "macos") { 128 } else { 4 };
+const PAGE_KEYS: bool = cfg!(target_os = "macos");
 const HISTORY_KEY: (i32, u32) = if cfg!(target_os = "macos") {
     (89, PRIMARY)
 } else {
@@ -41,6 +42,13 @@ const DOWNLOADS_KEY: (i32, u32) = if cfg!(target_os = "macos") {
 } else {
     (74, PRIMARY)
 };
+
+fn page_key(key: i32, modifiers: u32) -> bool {
+    PAGE_KEYS
+        && modifiers & PRIMARY != 0
+        && (matches!(key, 48 | 80 | 96 | 107 | 109 | 187 | 189)
+            || (key == 73 && modifiers & 8 != 0))
+}
 
 fn panel_shortcut(key: i32, modifiers: u32) -> Option<&'static str> {
     let held = modifiers & (PRIMARY | 2 | 8);
@@ -1567,7 +1575,7 @@ impl Core {
                         .and_then(|v| v.browser())
                         .and_then(|b| b.main_frame())
                     {
-                        frame.execute_java_script(Some(&CefString::from("requestAnimationFrame(()=>requestAnimationFrame(()=>window.cefQuery({request:JSON.stringify({cmd:'internal.painted'}),onSuccess:()=>{},onFailure:()=>{}})))")), None, 0);
+                        frame.execute_java_script(Some(&CefString::from("(()=>{let sent=false;const painted=()=>{if(!sent){sent=true;window.cefQuery({request:JSON.stringify({cmd:'internal.painted'}),onSuccess:()=>{},onFailure:()=>{}})}};requestAnimationFrame(()=>requestAnimationFrame(painted));setTimeout(painted,1000)})()")), None, 0);
                     }
                 } else {
                     self.emit("mods", &self.mods);
@@ -1842,6 +1850,28 @@ impl Core {
                         tab.sleep = SleepState::Discarded;
                         tab.loading = false;
                     }
+                }
+            }
+            "tab.mute" | "tab.zoom" | "tab.print" | "tab.devtools" => {
+                let host = self
+                    .browser(&id)
+                    .and_then(|browser| browser.host())
+                    .ok_or("tab is not loaded")?;
+                match cmd {
+                    "tab.mute" => {
+                        host.set_audio_muted((host.is_audio_muted() == 0) as i32);
+                        if let Some(tab) = self.model.tab_mut(&id) {
+                            tab.muted = host.is_audio_muted() != 0;
+                        }
+                    }
+                    "tab.zoom" => host.zoom(match value["dir"].as_str() {
+                        Some("in") => ZoomCommand::IN,
+                        Some("out") => ZoomCommand::OUT,
+                        _ => ZoomCommand::RESET,
+                    }),
+                    "tab.print" => host.print(),
+                    _ if host.has_dev_tools() != 0 => host.close_dev_tools(),
+                    _ => host.show_dev_tools(None, None, None, None),
                 }
             }
             _ => {
@@ -2746,6 +2776,11 @@ impl Core {
         }
         let command = match key {
             27 if shift => json!({"cmd":"tab.new","url":"inertial://taskmanager"}),
+            80 if PAGE_KEYS && ctrl => json!({"cmd":"tab.print","id":active}),
+            73 if PAGE_KEYS && ctrl && alt => json!({"cmd":"tab.devtools","id":active}),
+            107 | 187 if PAGE_KEYS && ctrl => json!({"cmd":"tab.zoom","id":active,"dir":"in"}),
+            109 | 189 if PAGE_KEYS && ctrl => json!({"cmd":"tab.zoom","id":active,"dir":"out"}),
+            48 | 96 if PAGE_KEYS && ctrl => json!({"cmd":"tab.zoom","id":active,"dir":"reset"}),
             27 if self.model.state.glance.is_some() => json!({"cmd":"glance.close"}),
             221 if ctrl => json!({"cmd":"workspace.next"}),
             219 if ctrl => json!({"cmd":"workspace.prev"}),
@@ -4036,7 +4071,7 @@ wrap_keyboard_handler! {
             let Some(event) = event else { return 0; };
             if event.type_ != KeyEventType::RAWKEYDOWN && event.type_ != KeyEventType::KEYDOWN { return 0; }
             let key = event.windows_key_code; let modifiers = event.modifiers;
-            let handled = (modifiers & PRIMARY != 0 && matches!(key, 49..=57 | 68 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 4 != 0 && key == 9) || panel_shortcut(key, modifiers).is_some() || (modifiers & (PRIMARY | 8) == PRIMARY | 8 && matches!(key, 67 | 83)) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
+            let handled = (modifiers & PRIMARY != 0 && matches!(key, 49..=57 | 68 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 4 != 0 && key == 9) || panel_shortcut(key, modifiers).is_some() || (modifiers & (PRIMARY | 8) == PRIMARY | 8 && matches!(key, 67 | 83)) || page_key(key, modifiers) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
             if !handled { return 0; }
             if let Some(shortcut) = shortcut { *shortcut = 1; }
             let id = self.id.clone();
@@ -4280,6 +4315,17 @@ mod tests {
         );
         assert_eq!(panel_shortcut(HISTORY_KEY.0, HISTORY_KEY.1 | 2), None);
         assert_eq!(panel_shortcut(76, PRIMARY), None);
+    }
+
+    #[test]
+    fn page_keys_are_ours_only_on_macos() {
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(page_key(80, PRIMARY), mac);
+        assert_eq!(page_key(187, PRIMARY | 2), mac);
+        assert_eq!(page_key(73, PRIMARY | 8), mac);
+        assert!(!page_key(73, PRIMARY));
+        assert!(!page_key(80, 0));
+        assert!(!page_key(49, PRIMARY));
     }
 
     #[test]

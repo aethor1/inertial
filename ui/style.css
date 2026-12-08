@@ -714,6 +714,7 @@ body.compact .sidebar-resizer {
 }
 
 .tab-audio {
+  cursor: pointer;
   color: var(--accent);
   display: inline-flex;
 }

@@ -912,7 +912,7 @@ function getOrUpdateTabRow(tab, isActive, inSplit, level) {
     if (tab.audible) {
       const audio = document.createElement("span");
       audio.className = "tab-audio";
-      audio.title = tab.muted ? "Muted" : "Playing audio";
+      audio.title = tab.muted ? "Muted: click to unmute" : "Playing audio: click to mute";
       audio.appendChild(createIcon(tab.muted ? "muted" : "volume"));
       indicatorsEl.appendChild(audio);
     }
@@ -1848,6 +1848,16 @@ function wireSidebarDelegation() {
         submitLabel: "Create",
         onSubmit: (name) => send({ cmd: "folder.create", name, workspace: state.activeWorkspace })
       });
+      return;
+    }
+
+    const audio = ev.target.closest(".tab-audio");
+    if (audio) {
+      const row = audio.closest(".tab-item[data-tab-id]");
+      if (row) {
+        ev.stopPropagation();
+        send({ cmd: "tab.mute", id: row.dataset.tabId });
+      }
       return;
     }
 
