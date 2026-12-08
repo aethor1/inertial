@@ -77,7 +77,19 @@ measure() {
     count="$(echo "$pids" | wc -w | xargs)"
     args="$(for p in $pids; do printf -- '-pid %s ' "$p"; done)"
     sample="$(top -l 2 -s "$idle" -c d -stats pid,cpu,idlew $args 2>/dev/null | awk '/^PID/ { header++; next } header == 2 && NF >= 3 { cpu += $2; wakeups += $3 } END { printf "%.2f %.1f", cpu, wakeups }')"
-    mem="$(top -l 1 -stats pid,mem $args 2>/dev/null | awk '/^PID/ { on = 1; next } on && NF >= 2 { print $2 }' | to_mb)"
+    top -l 1 -stats pid,mem $args 2>/dev/null | awk '/^PID/ { on = 1; next } on && NF >= 2 { print $1, $2 }' > "$work/mem.txt"
+    mem="$(awk '{ print $2 }' "$work/mem.txt" | to_mb)"
+    ps -A -o pid=,command= | awk '
+        function mb(v,  u, n) { sub(/[+-]$/, "", v); u = substr(v, length(v)); n = v + 0
+            if (u == "G") n *= 1024; else if (u == "K") n /= 1024; else if (u == "B") n /= 1048576; return n }
+        NR == FNR { mem[$1] = $2; next }
+        ($1 in mem) {
+            kind = "browser"
+            if (match($0, /--type=[a-z-]+/)) kind = substr($0, RSTART + 7, RLENGTH - 7)
+            if (kind == "utility" && match($0, /--utility-sub-type=[a-z]+/)) kind = substr($0, RSTART + 19, RLENGTH - 19)
+            total[kind] += mb(mem[$1]); count[kind]++
+        }
+        END { for (k in total) { printf "%s%s %d MB%s", sep, k, total[k], (count[k] > 1 ? " (" count[k] ")" : ""); sep = ", " } }' "$work/mem.txt" - > "$work/breakdown.txt"
     set -- $sample
     echo "$count $mem $1 $(awk -v w="$2" -v s="$idle" 'BEGIN { printf "%.1f", w / s }')"
 }
@@ -136,7 +148,7 @@ PY
     for id in $ids; do INERTIAL_DATA_DIR="$data" "$cli" eval --tab "$id" 1 >/dev/null 2>&1; done
     sleep "${settle:-$((30 + n / 2))}"
     set -- $(measure "$pid")
-    row Inertial "$n tabs" "$ready" "$1" "$2" "$3" "$4" "settle=${settle:-$((30 + n / 2))}s"
+    row Inertial "$n tabs" "$ready" "$1" "$2" "$3" "$4" "settle=${settle:-$((30 + n / 2))}s; $(cat "$work/breakdown.txt")"
     kill_tree "$pid"
 }
 
@@ -147,7 +159,7 @@ run_chrome() {
     pid=$!; launched+=("$pid")
     sleep "${settle:-$((30 + n / 2))}"
     set -- $(measure "$pid")
-    row Chrome "$n tabs" n/a "$1" "$2" "$3" "$4" "settle=${settle:-$((30 + n / 2))}s"
+    row Chrome "$n tabs" n/a "$1" "$2" "$3" "$4" "settle=${settle:-$((30 + n / 2))}s; $(cat "$work/breakdown.txt")"
     kill_tree "$pid"
 }
 

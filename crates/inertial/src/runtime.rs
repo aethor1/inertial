@@ -2862,6 +2862,9 @@ impl SleepHost for Core {
             None,
         )
     }
+    fn purge_memory(&mut self, id: &str) -> Result<(), String> {
+        self.cdp(id, "HeapProfiler.collectGarbage", json!({}), None)
+    }
     fn close_browser(&mut self, id: &str) -> Result<(), String> {
         let Some(browser) = self.browser(id) else {
             self.close_content(id);
@@ -3268,7 +3271,7 @@ wrap_app! {
                     }
                 }
                 // shortcut: CEF 158 actor UI dereferences missing tab metadata, remove GlicActorUi after the upstream child-browser fix
-                command.append_switch_with_value(Some(&CefString::from("disable-features")), Some(&CefString::from("Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,GlicActorUi,SpareRendererForSitePerProcess,BackForwardCache,UseEcoQoSForBackgroundProcess")));
+                command.append_switch_with_value(Some(&CefString::from("disable-features")), Some(&CefString::from("Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,GlicActorUi,SpareRendererForSitePerProcess,BackForwardCache,UseEcoQoSForBackgroundProcess,Prerender2,NoStatePrefetch")));
                 command.append_switch(Some(&CefString::from("disable-background-networking")));
                 command.append_switch_with_value(Some(&CefString::from("enable-features")), Some(&CefString::from("IntensiveWakeUpThrottling")));
                 command.append_switch(Some(&CefString::from("process-per-site")));
