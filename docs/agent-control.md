@@ -2,6 +2,10 @@
 
 Inertial exposes a local automation interface for terminal coding agents (such as Claude Code and Codex) through the `inertial` CLI (`crates/inertial-cli`). The transport is JSON lines over a local Windows named pipe, and the CLI prints compact text so agents spend minimal tokens driving the browser.
 
+## macOS
+
+The same protocol runs over a Unix domain socket instead of a named pipe: `~/Library/Application Support/Inertial/agent.sock` (or `$TMPDIR/inertial-<profile key>.sock` when that path is too long for a socket). The socket is created with mode `0600`, every connection is checked with `getpeereid` and must come from the same user, and the token file `agent.token` next to it is `0600`. The CLI ships inside the app at `Inertial.app/Contents/Helpers/inertial`; link it onto your `PATH`, for example `ln -s /Applications/Inertial.app/Contents/Helpers/inertial /usr/local/bin/inertial`.
+
 ## Security Model
 
 - **Local named pipe only**: the browser process serves `\\.\pipe\inertial-agent-<user SID>`. No TCP port is opened, so web pages and remote hosts on the network cannot reach the interface.

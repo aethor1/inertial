@@ -33,12 +33,9 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::AllowSetForegroundWindow,
 };
 
-use super::normalize_url;
-
-const MAX_PAYLOAD_BYTES: usize = 65_536;
-const MAX_URLS_PER_MESSAGE: usize = 16;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(2);
+use super::{
+    normalize_url, CONNECT_TIMEOUT, DISPATCH_TIMEOUT, MAX_PAYLOAD_BYTES, MAX_URLS_PER_MESSAGE,
+};
 
 pub fn command_line() -> String {
     unsafe {

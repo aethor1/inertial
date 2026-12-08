@@ -4124,6 +4124,15 @@ fn toggle_sidebar() {
 }
 
 #[cfg(target_os = "macos")]
+fn open_urls(urls: Vec<String>) {
+    let urls: Vec<String> = urls
+        .iter()
+        .filter_map(|url| launch::normalize_url(url))
+        .collect();
+    later(0, move |core| core.open_external_urls(urls));
+}
+
+#[cfg(target_os = "macos")]
 fn quit() {
     later(0, |core| match core.window.clone() {
         Some(window) => window.close(),
@@ -4149,7 +4158,7 @@ pub fn run() -> Result<(), String> {
         std::process::exit(exit);
     }
     #[cfg(target_os = "macos")]
-    platform::setup_app(quit, toggle_sidebar)?;
+    platform::setup_app(quit, toggle_sidebar, open_urls)?;
     let browser_ms = platform::process_age_ms();
     let launch_urls = launch::launch_urls();
     let Some(_instance) = platform::SingleInstance::acquire()? else {

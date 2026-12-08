@@ -1,4 +1,9 @@
-use std::{ffi::OsStr, fs, path::Path};
+use std::{ffi::OsStr, fs, path::Path, time::Duration};
+
+const MAX_PAYLOAD_BYTES: usize = 65_536;
+const MAX_URLS_PER_MESSAGE: usize = 16;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
 mod windows;

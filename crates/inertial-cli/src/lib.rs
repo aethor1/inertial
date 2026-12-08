@@ -175,19 +175,29 @@ use self::windows::open_pipe;
 #[cfg(windows)]
 pub use self::windows::{current_user_sid, default_pipe_path, pipe_options, verify_pipe_server};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use self::macos::default_pipe_path;
+#[cfg(target_os = "macos")]
+use self::macos::open_pipe;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn default_pipe_path() -> io::Result<String> {
     Err(unsupported())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn open_pipe(_pipe: &str) -> io::Result<fs::File> {
     Err(unsupported())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn unsupported() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "Inertial requires Windows")
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Inertial requires Windows or macOS",
+    )
 }
 
 impl Cli {

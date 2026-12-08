@@ -596,10 +596,11 @@ function renderSettingsBody(body, state) {
   const agentSwitch = createSwitch(Boolean(state?.agentEnabled), "Toggle agent control", (next) => {
     sendFn({ cmd: "agent.toggle", enabled: next });
   });
-  agentSwitch.disabled = IS_MAC;
   addRow(
     "Agent Control",
-    IS_MAC ? "Not available on macOS yet." : "Allow local CLI agents to connect via authenticated Windows named pipe.",
+    IS_MAC
+      ? "Allow local CLI agents to connect through an authenticated local socket."
+      : "Allow local CLI agents to connect via authenticated Windows named pipe.",
     agentSwitch
   );
 

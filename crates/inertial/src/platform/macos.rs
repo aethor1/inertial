@@ -16,6 +16,14 @@ use std::{
     env,
     ffi::c_void,
     fs::{self, File, TryLockError},
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
+    },
     path::{Path, PathBuf},
     sync::{LazyLock, OnceLock},
     time::Instant,
@@ -27,6 +35,7 @@ const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static QUIT: OnceLock<fn()> = OnceLock::new();
 static TOGGLE_SIDEBAR: OnceLock<fn()> = OnceLock::new();
+static OPEN_URLS: OnceLock<fn(Vec<String>)> = OnceLock::new();
 
 pub fn native(window: &cef::Window) -> NativeWindow {
     window.window_handle()
@@ -110,6 +119,29 @@ define_class!(
     unsafe impl CefAppProtocol for InertialApplication {}
 );
 
+define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "InertialAppDelegate"]
+    struct AppDelegate;
+
+    impl AppDelegate {
+        #[unsafe(method(application:openURLs:))]
+        unsafe fn open_urls(&self, _app: &AnyObject, urls: &AnyObject) {
+            let count: usize = msg_send![urls, count];
+            let list = (0..count)
+                .filter_map(|index| {
+                    let url: *mut AnyObject = msg_send![urls, objectAtIndex: index];
+                    let text: *mut NSString = msg_send![url, absoluteString];
+                    text.as_ref().map(|text| text.to_string())
+                })
+                .collect();
+            if let Some(open) = OPEN_URLS.get() {
+                open(list);
+            }
+        }
+    }
+);
+
 impl InertialApplication {
     extern_methods! {
         #[unsafe(method(sharedApplication))]
@@ -117,16 +149,26 @@ impl InertialApplication {
     }
 }
 
-pub fn setup_app(quit: fn(), toggle_sidebar: fn()) -> Result<(), String> {
+pub fn setup_app(
+    quit: fn(),
+    toggle_sidebar: fn(),
+    open_urls: fn(Vec<String>),
+) -> Result<(), String> {
     let _ = QUIT.set(quit);
     let _ = TOGGLE_SIDEBAR.set(toggle_sidebar);
+    let _ = OPEN_URLS.set(open_urls);
     let _ = InertialApplication::shared_application();
     let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
     let app = NSApp(mtm);
     if !app.isKindOfClass(InertialApplication::class()) {
         return Err("NSApplication was created before Inertial's application class".into());
     }
-    unsafe { install_menu(&app) };
+    unsafe {
+        install_menu(&app);
+        let delegate: Retained<AppDelegate> = msg_send![AppDelegate::class(), new];
+        let _: () = msg_send![&*app, setDelegate: &*delegate];
+        std::mem::forget(delegate);
+    }
     Ok(())
 }
 
@@ -289,7 +331,7 @@ pub fn bring_to_front(window: NativeWindow) {
     }
 }
 
-// shortcut: a second launch cannot reach the running instance until the launch socket exists (M4)
+// shortcut: a second launch that cannot reach the launch socket just exits, activate the running app through NSRunningApplication if that case shows up
 pub fn focus_existing_window() {}
 
 pub fn register_gpu_preference() -> Result<(), String> {
@@ -330,4 +372,26 @@ impl PowerNotifications {
     pub fn start(_window: NativeWindow, _callback: impl Fn() + 'static) -> Result<Self, String> {
         Err("power notifications are not available on macOS yet".into())
     }
+}
+
+pub fn bind_socket(path: &Path) -> io::Result<UnixListener> {
+    if UnixStream::connect(path).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("{} is already served", path.display()),
+        ));
+    }
+    let _ = fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+pub fn peer_is_current_user(stream: &UnixStream) -> bool {
+    unsafe extern "C" {
+        fn getpeereid(fd: i32, uid: *mut u32, gid: *mut u32) -> i32;
+        fn getuid() -> u32;
+    }
+    let (mut uid, mut gid) = (u32::MAX, u32::MAX);
+    unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == getuid() }
 }
