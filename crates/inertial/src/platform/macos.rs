@@ -6,7 +6,7 @@ use objc2::{
     class, define_class, extern_methods, msg_send,
     rc::Retained,
     runtime::{AnyObject, Bool, NSObjectProtocol, Sel},
-    sel, ClassType, DefinedClass, MainThreadMarker,
+    sel, AllocAnyThread, ClassType, DefinedClass, MainThreadMarker,
 };
 use objc2_app_kit::{NSApp, NSApplication, NSEvent};
 use objc2_foundation::NSString;
@@ -338,9 +338,9 @@ pub fn register_gpu_preference() -> Result<(), String> {
     Ok(())
 }
 
-// shortcut: power state is not read on macOS, use IOPSCopyPowerSourcesInfo and NSProcessInfo.lowPowerModeEnabled in M5
 pub fn power() -> Value {
-    json!({"onBattery": false, "batterySaver": false, "percent": null})
+    let system = inertial_taskmgr::Sampler::system();
+    json!({"onBattery": system.on_battery, "batterySaver": system.battery_saver, "percent": system.battery_pct})
 }
 
 // shortcut: measured from the start of run(), not process creation, use proc_pidinfo start time when boot numbers are compared across platforms
@@ -359,18 +359,163 @@ pub fn terminate(pid: u32) -> Result<(), String> {
     }
 }
 
-pub struct MemoryWatcher;
+type Callback = Box<dyn Fn() + Send + Sync>;
 
-// shortcut: no memory-pressure events on macOS yet, use DISPATCH_SOURCE_TYPE_MEMORYPRESSURE in M5
-pub fn watch_low_memory(_callback: impl Fn() + Send + 'static) -> Result<MemoryWatcher, String> {
-    Ok(MemoryWatcher)
+define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "InertialObserver"]
+    #[ivars = Callback]
+    struct Observer;
+
+    impl Observer {
+        #[unsafe(method(notify:))]
+        fn notify(&self, _note: Option<&AnyObject>) {
+            (self.ivars())();
+        }
+    }
+);
+
+pub struct Observation(Retained<Observer>);
+
+impl Observation {
+    pub fn start(name: &str, callback: impl Fn() + Send + Sync + 'static) -> Self {
+        let observer = Observer::alloc().set_ivars(Box::new(callback) as Callback);
+        let observer: Retained<Observer> = unsafe { msg_send![super(observer), init] };
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, addObserver: &*observer, selector: sel!(notify:), name: &*NSString::from_str(name), object: std::ptr::null_mut::<AnyObject>()];
+        }
+        Self(observer)
+    }
 }
 
-pub struct PowerNotifications;
+impl Drop for Observation {
+    fn drop(&mut self) {
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, removeObserver: &*self.0];
+        }
+    }
+}
+
+type Object = *mut c_void;
+
+unsafe extern "C" {
+    static _dispatch_source_type_memorypressure: u8;
+    fn dispatch_get_global_queue(identifier: isize, flags: usize) -> Object;
+    fn dispatch_source_create(kind: *const u8, handle: usize, mask: usize, queue: Object)
+        -> Object;
+    fn dispatch_set_context(object: Object, context: *mut c_void);
+    fn dispatch_source_set_event_handler_f(source: Object, handler: extern "C" fn(*mut c_void));
+    fn dispatch_source_set_cancel_handler_f(source: Object, handler: extern "C" fn(*mut c_void));
+    fn dispatch_resume(object: Object);
+    fn dispatch_source_cancel(source: Object);
+    fn dispatch_release(object: Object);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFRunLoopCommonModes: *const c_void;
+    fn CFRunLoopGetMain() -> *const c_void;
+    fn CFRunLoopAddSource(run_loop: *const c_void, source: *const c_void, mode: *const c_void);
+    fn CFRunLoopSourceInvalidate(source: *const c_void);
+    fn CFRelease(value: *const c_void);
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPSNotificationCreateRunLoopSource(
+        callback: extern "C" fn(*mut c_void),
+        context: *mut c_void,
+    ) -> *const c_void;
+}
+
+extern "C" fn call(context: *mut c_void) {
+    unsafe { (*context.cast::<Callback>())() }
+}
+
+extern "C" fn free(context: *mut c_void) {
+    drop(unsafe { Box::from_raw(context.cast::<Callback>()) });
+}
+
+const MEMORY_WARN: usize = 0x02;
+const MEMORY_CRITICAL: usize = 0x04;
+
+pub struct MemoryWatcher(Object);
+
+unsafe impl Send for MemoryWatcher {}
+
+pub fn watch_low_memory(
+    callback: impl Fn() + Send + Sync + 'static,
+) -> Result<MemoryWatcher, String> {
+    unsafe {
+        let source = dispatch_source_create(
+            &_dispatch_source_type_memorypressure,
+            0,
+            MEMORY_WARN | MEMORY_CRITICAL,
+            dispatch_get_global_queue(0, 0),
+        );
+        if source.is_null() {
+            return Err("could not create a memory pressure source".into());
+        }
+        let context = Box::into_raw(Box::new(Box::new(callback) as Callback));
+        dispatch_set_context(source, context.cast());
+        dispatch_source_set_event_handler_f(source, call);
+        dispatch_source_set_cancel_handler_f(source, free);
+        dispatch_resume(source);
+        Ok(MemoryWatcher(source))
+    }
+}
+
+impl Drop for MemoryWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            dispatch_source_cancel(self.0);
+            dispatch_release(self.0);
+        }
+    }
+}
+
+pub struct PowerNotifications {
+    source: *const c_void,
+    context: *mut Callback,
+    _low_power: Observation,
+}
 
 impl PowerNotifications {
-    pub fn start(_window: NativeWindow, _callback: impl Fn() + 'static) -> Result<Self, String> {
-        Err("power notifications are not available on macOS yet".into())
+    pub fn start(
+        _window: NativeWindow,
+        callback: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let callback = std::sync::Arc::new(callback);
+        let low_power = {
+            let callback = callback.clone();
+            Observation::start("NSProcessInfoPowerStateDidChangeNotification", move || {
+                callback()
+            })
+        };
+        let context = Box::into_raw(Box::new(Box::new(move || callback()) as Callback));
+        let source = unsafe { IOPSNotificationCreateRunLoopSource(call, context.cast()) };
+        if source.is_null() {
+            free(context.cast());
+            return Err("IOPSNotificationCreateRunLoopSource failed".into());
+        }
+        unsafe { CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes) };
+        Ok(Self {
+            source,
+            context,
+            _low_power: low_power,
+        })
+    }
+}
+
+impl Drop for PowerNotifications {
+    fn drop(&mut self) {
+        unsafe {
+            CFRunLoopSourceInvalidate(self.source);
+            CFRelease(self.source);
+        }
+        free(self.context.cast());
     }
 }
 
@@ -394,4 +539,45 @@ pub fn peer_is_current_user(stream: &UnixStream) -> bool {
     }
     let (mut uid, mut gid) = (u32::MAX, u32::MAX);
     unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == getuid() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    fn post(name: &str) {
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, postNotificationName: &*NSString::from_str(name), object: std::ptr::null_mut::<AnyObject>()];
+        }
+    }
+
+    #[test]
+    fn observation_calls_back_until_dropped() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let observation = Observation::start("InertialTestNotification", move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        post("InertialTestNotification");
+        post("InertialOtherNotification");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        drop(observation);
+        post("InertialTestNotification");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&count), 1);
+    }
+
+    #[test]
+    fn power_and_memory_watchers_start_and_stop() {
+        let power = power();
+        assert!(power["onBattery"].is_boolean() && power["batterySaver"].is_boolean());
+        assert!(power["percent"].as_u64().is_none_or(|p| p <= 100));
+        drop(PowerNotifications::start(std::ptr::null_mut(), || {}).unwrap());
+        drop(watch_low_memory(|| {}).unwrap());
+    }
 }

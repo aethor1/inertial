@@ -2,10 +2,11 @@
 
 Inertial's goal is a browser that coding agents can drive cheaply and safely, that stays out of the user's way, and that costs close to nothing when idle. This plan turns that into four tracks with measurable exit criteria. It builds on [resource-plan.md](resource-plan.md) (ranked resource work, mostly Windows) and [macos-port.md](macos-port.md) (the macOS port); it does not repeat them.
 
-Status on 2026-12-07: Windows is feature-complete for the original spec. macOS boots and browses (Alloy tabs, bookmarks, history, downloads) and now has agent control (2a); power, memory and per-process metrics are still stubs there.
+Status on 2026-12-07: Windows is feature-complete for the original spec. macOS boots and browses (Alloy tabs, bookmarks, history, downloads), has agent control (2a) and real resource inputs for the sleep policy (1a).
 
 Progress:
 - Phase 0: `bench/bench.sh`, `scripts/smoke-mac.sh` and the `macos` CI job are written; the smoke test passes locally (11 checks). First macOS baseline (10 tabs, M1, busy machine) is in `bench/results/2026-12-07-macos.md`; 50-tab and real-load runs are still to do, and the CI job has not run on GitHub.
+- 1a: done. Per-process CPU, footprint, resident size, disk I/O, uptime and `--type=` kinds from `proc_pid_rusage` v4, `proc_listchildpids` and `KERN_PROCARGS2`; system memory from `hw.memsize` and `kern.memorystatus_level` (the kernel's own pressure figure, simpler than `host_statistics64`); battery, AC and Low Power Mode from IOKit and `NSProcessInfo` with run-loop and notification callbacks (no more 30 s polling); memory-pressure dispatch source; occlusion notification for covered or minimized windows; idle system from `HOST_CPU_LOAD_INFO` and HID idle time. `PRIO_DARWIN_BG` sticks on CEF renderers (PRI 47 to 4); Chromium already backgrounds hidden renderers through a separate knob, so ours mainly adds the I/O throttling, and clearing it does not undo Chromium's. GPU columns stay 0 (no public per-process GPU counters).
 - 2a: done locally. Agent socket server and CLI client, launch forwarding, `application:openURLs:` and the http/https/html declarations in Info.plist, with 6 new tests and smoke coverage.
 
 ## Budgets (the definition of "lean")

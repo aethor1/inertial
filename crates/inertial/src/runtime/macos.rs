@@ -1,4 +1,4 @@
-use super::{Content, ContentDelegate};
+use super::{later, Content, ContentDelegate};
 use crate::resources::VisibilityWatcher;
 use cef::*;
 use std::{cell::RefCell, collections::HashMap};
@@ -38,7 +38,10 @@ pub(super) fn popup_info(_info: &WindowInfo, _parent: &Window, _rect: &Rect) -> 
 }
 
 pub(super) fn visibility_watcher() -> std::io::Result<VisibilityWatcher> {
-    Ok(VisibilityWatcher)
+    Ok(VisibilityWatcher::start(
+        "NSWindowDidChangeOcclusionStateNotification",
+        || later(0, |core| core.update_window_visibility()),
+    ))
 }
 
 pub(super) fn show_child(host: &BrowserHost, visible: bool) {
