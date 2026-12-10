@@ -6,13 +6,14 @@ use std::{
 };
 
 fn root() -> PathBuf {
-    let beside = std::env::current_exe()
-        .unwrap_or_default()
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join("ui");
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.parent().unwrap_or(std::path::Path::new("."));
+    let beside = dir.join("ui");
+    let bundle = dir.join("../Resources/ui");
     if beside.join("index.html").is_file() {
         beside
+    } else if bundle.join("index.html").is_file() {
+        bundle
     } else {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui")
     }
@@ -291,6 +292,7 @@ mod tests {
     #[test]
     fn rejects_traversal() {
         assert_eq!(super::resource("inertial://ui/%2e%2e/Cargo.toml").2, 403);
+        #[cfg(windows)]
         assert_eq!(super::resource("inertial://ui/C:%5cWindows").2, 403);
         assert_eq!(super::resource("inertial://ui/%00index.html").2, 403);
     }

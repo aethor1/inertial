@@ -20,15 +20,51 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SetParent, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WS_EX_NOACTIVATE, WS_VISIBLE,
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+#[cfg(target_os = "macos")]
+use self::macos as host;
+#[cfg(windows)]
+use self::windows as host;
+
+const PRIMARY: u32 = if cfg!(target_os = "macos") { 128 } else { 4 };
+const PAGE_KEYS: bool = cfg!(target_os = "macos");
+const HISTORY_KEY: (i32, u32) = if cfg!(target_os = "macos") {
+    (89, PRIMARY)
+} else {
+    (72, PRIMARY)
+};
+const DOWNLOADS_KEY: (i32, u32) = if cfg!(target_os = "macos") {
+    (76, PRIMARY | 8)
+} else {
+    (74, PRIMARY)
 };
 
+fn page_key(key: i32, modifiers: u32) -> bool {
+    PAGE_KEYS
+        && modifiers & PRIMARY != 0
+        && (matches!(key, 48 | 70 | 71 | 80 | 96 | 107 | 109 | 187 | 189)
+            || (key == 73 && modifiers & 8 != 0))
+}
+
+fn panel_shortcut(key: i32, modifiers: u32) -> Option<&'static str> {
+    let held = modifiers & (PRIMARY | 2 | 8);
+    if (key, held) == HISTORY_KEY {
+        Some("history")
+    } else if (key, held) == DOWNLOADS_KEY {
+        Some("downloads")
+    } else {
+        None
+    }
+}
+
 thread_local! { static CORE: RefCell<Option<Core>> = const { RefCell::new(None) }; }
+thread_local! { static DOWNLOAD_CALLBACKS: RefCell<HashMap<u32, DownloadItemCallback>> = RefCell::new(HashMap::new()); }
 static ROUTER: OnceLock<Arc<BrowserSideRouter>> = OnceLock::new();
 static STOPPED: AtomicBool = AtomicBool::new(false);
-static VISIBILITY_PENDING: AtomicBool = AtomicBool::new(false);
 static NET: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Default::default);
 
 #[cfg(not(test))]
@@ -98,43 +134,6 @@ fn later(delay: i64, job: impl FnOnce(&mut Core) + Send + 'static) {
         } else {
             post_delayed_task(ThreadId::UI, Some(&mut task), delay);
         }
-    }
-}
-
-unsafe extern "system" fn visibility_event(
-    _hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
-    event: u32,
-    window: windows_sys::Win32::Foundation::HWND,
-    object: i32,
-    _child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    if !matches!(
-        event,
-        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
-    ) && (object != OBJID_WINDOW
-        || window.is_null()
-        || !matches!(
-            event,
-            EVENT_OBJECT_DESTROY
-                | EVENT_OBJECT_SHOW
-                | EVENT_OBJECT_HIDE
-                | EVENT_OBJECT_REORDER
-                | EVENT_OBJECT_LOCATIONCHANGE
-                | EVENT_OBJECT_CLOAKED
-                | EVENT_OBJECT_UNCLOAKED
-        )
-        || (event != EVENT_OBJECT_DESTROY && GetAncestor(window, GA_ROOT) != window))
-    {
-        return;
-    }
-    if !VISIBILITY_PENDING.swap(true, Ordering::AcqRel) {
-        later(100, |core| {
-            VISIBILITY_PENDING.store(false, Ordering::Release);
-            core.update_window_visibility();
-        });
     }
 }
 
@@ -681,6 +680,8 @@ struct Core {
     mods: Value,
     browsers: HashMap<i32, Browser>,
     downloads: HashMap<String, HashSet<u32>>,
+    download_ids: HashMap<u32, String>,
+    downloads_emitted: Option<Instant>,
     history: History,
     history_writable: bool,
     history_dirty: bool,
@@ -771,6 +772,8 @@ impl Core {
             mods: Value::Null,
             browsers: HashMap::new(),
             downloads: HashMap::new(),
+            download_ids: HashMap::new(),
+            downloads_emitted: None,
         }
     }
     fn emit_to_frame(&self, frame: &Frame, event: &str, data: &Value) {
@@ -1143,22 +1146,7 @@ impl Core {
             EnsureAction::Ready | EnsureAction::Defer => Ok(()),
             EnsureAction::Create(generation) => {
                 let mut client = BrowserClient::new(id.to_owned(), generation);
-                let mut info = WindowInfo {
-                    runtime_style: RuntimeStyle::CHROME,
-                    ..Default::default()
-                }
-                .set_as_child(window.window_handle(), &self.rect);
-                info.style &= !WS_VISIBLE;
-                info.ex_style |= WS_EX_NOACTIVATE;
-                if browser_host_create_browser(
-                    Some(&info),
-                    Some(&mut client),
-                    Some(&CefString::from(url)),
-                    Some(&BrowserSettings::default()),
-                    None,
-                    None,
-                ) == 0
-                {
+                if !host::create(window, &mut client, url, &self.rect) {
                     self.lifecycle.abort_create(id, generation);
                     return Err("create Chrome browser failed".into());
                 }
@@ -1317,7 +1305,7 @@ impl Core {
                 self.overlay_open,
                 glance_open,
             );
-            position(entry, bounds.as_ref(), scale);
+            host::position(entry, bounds.as_ref(), scale);
         }
         if glance_open {
             self.ensure("glance")?;
@@ -1332,7 +1320,7 @@ impl Core {
                     self.overlay_open,
                     true,
                 );
-                position(entry, bounds.as_ref(), scale);
+                host::position(entry, bounds.as_ref(), scale);
             }
         } else {
             self.close_content("glance");
@@ -1385,7 +1373,7 @@ impl Core {
         let covered = self
             .window
             .as_ref()
-            .is_some_and(|window| resources::window_covered(window.window_handle().0.cast()));
+            .is_some_and(|window| resources::window_covered(platform::native(window)));
         if covered != self.window_covered {
             self.window_covered = covered;
             self.sleep_tick.changed(Instant::now());
@@ -1471,16 +1459,7 @@ impl Core {
                         view.set_visible(!hidden as i32);
                     }
                 } else {
-                    unsafe {
-                        ShowWindow(
-                            host.window_handle().0.cast(),
-                            if native_visible {
-                                SW_SHOWNOACTIVATE
-                            } else {
-                                SW_HIDE
-                            },
-                        );
-                    }
+                    host::show_child(&host, native_visible);
                 }
                 host.was_hidden(hidden as i32);
                 self.view_hidden.insert(id, (hidden, native_visible));
@@ -1596,7 +1575,7 @@ impl Core {
                         .and_then(|v| v.browser())
                         .and_then(|b| b.main_frame())
                     {
-                        frame.execute_java_script(Some(&CefString::from("requestAnimationFrame(()=>requestAnimationFrame(()=>window.cefQuery({request:JSON.stringify({cmd:'internal.painted'}),onSuccess:()=>{},onFailure:()=>{}})))")), None, 0);
+                        frame.execute_java_script(Some(&CefString::from("(()=>{let sent=false;const painted=()=>{if(!sent){sent=true;window.cefQuery({request:JSON.stringify({cmd:'internal.painted'}),onSuccess:()=>{},onFailure:()=>{}})}};requestAnimationFrame(()=>requestAnimationFrame(painted));setTimeout(painted,1000)})()")), None, 0);
                     }
                 } else {
                     self.emit("mods", &self.mods);
@@ -1684,6 +1663,45 @@ impl Core {
                     "restartRequired": true,
                     "extensions": list,
                 }));
+            }
+            "history.query" => {
+                let text = value["text"].as_str().unwrap_or("");
+                let limit = value["limit"].as_u64().unwrap_or(300).min(1000) as usize;
+                return Ok(json!(self.model.query_history(text, limit)));
+            }
+            "downloads.list" => {
+                return Ok(json!(self.model.downloads));
+            }
+            "downloads.cancel" => {
+                let id = value["id"].as_str().ok_or("missing id")?;
+                let key = self
+                    .download_ids
+                    .iter()
+                    .find(|(_, ours)| ours.as_str() == id)
+                    .map(|(key, _)| *key)
+                    .ok_or("download is not running")?;
+                DOWNLOAD_CALLBACKS.with(|callbacks| {
+                    if let Some(callback) = callbacks.borrow().get(&key) {
+                        callback.cancel();
+                    }
+                });
+                return Ok(json!({}));
+            }
+            "downloads.open" | "downloads.show" => {
+                let (path, complete) =
+                    self.download_path(value["id"].as_str().ok_or("missing id")?)?;
+                let reveal = cmd == "downloads.show";
+                if (!reveal && !complete) || !path.is_file() {
+                    return Err("download file is not available".into());
+                }
+                platform::open_path(&path, reveal).map_err(|e| e.to_string())?;
+                return Ok(json!({}));
+            }
+            "downloads.clear" => {
+                self.model.command(value)?;
+                self.emit_downloads();
+                self.changed();
+                return Ok(json!({}));
             }
             "agent.status" => {
                 return Ok(self.emit_agent_status());
@@ -1832,6 +1850,37 @@ impl Core {
                         tab.sleep = SleepState::Discarded;
                         tab.loading = false;
                     }
+                }
+            }
+            "tab.mute" | "tab.zoom" | "tab.print" | "tab.devtools" | "tab.find" => {
+                let host = self
+                    .browser(&id)
+                    .and_then(|browser| browser.host())
+                    .ok_or("tab is not loaded")?;
+                match cmd {
+                    "tab.mute" => {
+                        host.set_audio_muted((host.is_audio_muted() == 0) as i32);
+                        if let Some(tab) = self.model.tab_mut(&id) {
+                            tab.muted = host.is_audio_muted() != 0;
+                        }
+                    }
+                    "tab.zoom" => host.zoom(match value["dir"].as_str() {
+                        Some("in") => ZoomCommand::IN,
+                        Some("out") => ZoomCommand::OUT,
+                        _ => ZoomCommand::RESET,
+                    }),
+                    "tab.print" => host.print(),
+                    "tab.find" => match value["text"].as_str().filter(|text| !text.is_empty()) {
+                        Some(text) => host.find(
+                            Some(&CefString::from(text)),
+                            value["forward"].as_bool().unwrap_or(true) as i32,
+                            0,
+                            value["next"].as_bool().unwrap_or(false) as i32,
+                        ),
+                        None => host.stop_finding(1),
+                    },
+                    _ if host.has_dev_tools() != 0 => host.close_dev_tools(),
+                    _ => host.show_dev_tools(None, None, None, None),
                 }
             }
             _ => {
@@ -2138,7 +2187,7 @@ impl Core {
             .as_ref()
             .ok_or_else(|| "window not ready".to_string())
             .and_then(|window| {
-                platform::PowerNotifications::start(window.window_handle().0.cast(), || {
+                platform::PowerNotifications::start(platform::native(window), || {
                     later(0, |core| core.refresh_power())
                 })
             }) {
@@ -2156,7 +2205,7 @@ impl Core {
             eprintln!("agent pipe: {error}");
         }
         self.schedule_sleep();
-        match resources::VisibilityWatcher::start(Some(visibility_event)) {
+        match host::visibility_watcher() {
             Ok(watcher) => self.visibility_watcher = Some(watcher),
             Err(error) => eprintln!("visibility notifications: {error}"),
         }
@@ -2291,7 +2340,7 @@ impl Core {
             let _ = self.command(&json!({"cmd": "tab.new", "url": url}));
         }
         if let Some(window) = &self.window {
-            platform::bring_to_front(window.window_handle().0.cast());
+            platform::bring_to_front(platform::native(window));
             window.activate();
         }
     }
@@ -2311,11 +2360,27 @@ impl Core {
             }
             return false;
         }
-        if let Some(tab) = self.model.tab_mut(id) {
-            tab.url = url;
-            return true;
+        let Some(tab) = self.model.tab_mut(id) else {
+            return false;
+        };
+        tab.url = url.clone();
+        if !self.model.agent_owned.contains(id) {
+            self.model.record_visit(&url, "");
         }
-        false
+        true
+    }
+    fn emit_downloads(&mut self) {
+        self.downloads_emitted = Some(Instant::now());
+        self.emit("downloads", &json!(self.model.downloads));
+    }
+    fn download_path(&self, id: &str) -> Result<(PathBuf, bool), String> {
+        let download = self
+            .model
+            .downloads
+            .iter()
+            .find(|d| d.id == id)
+            .ok_or("unknown download")?;
+        Ok((PathBuf::from(&download.path), download.state == "complete"))
     }
     fn focus_split_tab(&mut self, id: &str) -> bool {
         if self.model.agent_owned.contains(id) {
@@ -2528,6 +2593,13 @@ impl Core {
             }
             match request.cmd.as_str() {
                 "tabs" => return Ok(Some(serde_json::to_value(&self.model.state.tabs).unwrap())),
+                "bookmarks" => return Ok(Some(json!(self.model.state.bookmarks))),
+                "history" => {
+                    let text = args["query"].as_str().unwrap_or("");
+                    let limit = args["limit"].as_u64().unwrap_or(50).min(1000) as usize;
+                    return Ok(Some(json!(self.model.query_history(text, limit))));
+                }
+                "downloads" => return Ok(Some(json!(self.model.downloads))),
                 "state" => return Ok(Some(serde_json::to_value(&self.model.state).unwrap())),
                 "bridge" => {
                     let command = &args["command"];
@@ -2709,13 +2781,41 @@ impl Core {
             Ok(None) => {}
         }
     }
+    fn focus_ui(&self) {
+        if let Some(host) = self
+            .ui
+            .as_ref()
+            .and_then(|v| v.browser())
+            .and_then(|b| b.host())
+        {
+            host.set_focus(1);
+        }
+    }
     fn shortcut(&mut self, key: i32, modifiers: u32) {
-        let ctrl = modifiers & 4 != 0;
+        let ctrl = modifiers & PRIMARY != 0;
         let shift = modifiers & 2 != 0;
         let alt = modifiers & 8 != 0;
         let active = self.model.state.active_tab.clone().unwrap_or_default();
+        if let Some(panel) = panel_shortcut(key, modifiers) {
+            self.emit("openPanel", &json!({ "panel": panel }));
+            return;
+        }
         let command = match key {
             27 if shift => json!({"cmd":"tab.new","url":"inertial://taskmanager"}),
+            70 if PAGE_KEYS && ctrl => {
+                self.focus_ui();
+                self.emit("find", &json!({}));
+                return;
+            }
+            71 if PAGE_KEYS && ctrl => {
+                self.emit("find", &json!({"next": true, "forward": !shift}));
+                return;
+            }
+            80 if PAGE_KEYS && ctrl => json!({"cmd":"tab.print","id":active}),
+            73 if PAGE_KEYS && ctrl && alt => json!({"cmd":"tab.devtools","id":active}),
+            107 | 187 if PAGE_KEYS && ctrl => json!({"cmd":"tab.zoom","id":active,"dir":"in"}),
+            109 | 189 if PAGE_KEYS && ctrl => json!({"cmd":"tab.zoom","id":active,"dir":"out"}),
+            48 | 96 if PAGE_KEYS && ctrl => json!({"cmd":"tab.zoom","id":active,"dir":"reset"}),
             27 if self.model.state.glance.is_some() => json!({"cmd":"glance.close"}),
             221 if ctrl => json!({"cmd":"workspace.next"}),
             219 if ctrl => json!({"cmd":"workspace.prev"}),
@@ -2727,15 +2827,9 @@ impl Core {
             }
             84 if ctrl => json!({"cmd":"tab.new"}),
             87 if ctrl => json!({"cmd":"tab.close","id":active}),
+            68 if ctrl => json!({"cmd":"bookmark.toggle","tabId":active}),
             76 if ctrl => {
-                if let Some(host) = self
-                    .ui
-                    .as_ref()
-                    .and_then(|v| v.browser())
-                    .and_then(|b| b.host())
-                {
-                    host.set_focus(1);
-                }
+                self.focus_ui();
                 self.emit("focusUrl", &json!({}));
                 return;
             }
@@ -2755,7 +2849,7 @@ impl Core {
                 let index = tabs.iter().position(|t| t == &active).unwrap_or(0);
                 json!({"cmd":"split.open","tabIds":[active,tabs[(index + 1) % tabs.len()]],"layout":"row"})
             }
-            9 if ctrl => {
+            9 if modifiers & 4 != 0 => {
                 let tabs: Vec<_> = self
                     .model
                     .state
@@ -2830,6 +2924,9 @@ impl SleepHost for Core {
             json!({"state":state}),
             None,
         )
+    }
+    fn purge_memory(&mut self, id: &str) -> Result<(), String> {
+        self.cdp(id, "HeapProfiler.collectGarbage", json!({}), None)
     }
     fn close_browser(&mut self, id: &str) -> Result<(), String> {
         let Some(browser) = self.browser(id) else {
@@ -3129,38 +3226,8 @@ fn resolve_glance_bounds(
     })
 }
 
-fn position(entry: &Content, bounds: Option<&Rect>, scale: f32) {
-    if let Some(host) = entry.browser.host() {
-        unsafe {
-            let window = host.window_handle().0.cast();
-            if let Some(rect) = bounds {
-                SetWindowPos(
-                    window,
-                    HWND_TOP,
-                    (rect.x as f32 * scale).round() as i32,
-                    (rect.y as f32 * scale).round() as i32,
-                    (rect.width.max(1) as f32 * scale).round() as i32,
-                    (rect.height.max(1) as f32 * scale).round() as i32,
-                    SWP_NOACTIVATE,
-                );
-            }
-        }
-    }
-}
-
-fn detach_child(browser: &Browser) {
-    if let Some(host) = browser.host() {
-        // shortcut: CEF forwards native child close to the root HWND, remove detachment when child close is fixed upstream
-        unsafe {
-            let window = host.window_handle().0.cast();
-            ShowWindow(window, SW_HIDE);
-            SetParent(window, std::ptr::null_mut());
-        }
-    }
-}
-
 fn close_child(browser: &Browser) {
-    detach_child(browser);
+    host::detach_child(browser);
     if let Some(host) = browser.host() {
         host.close_browser(1);
     }
@@ -3267,16 +3334,19 @@ wrap_app! {
                     }
                 }
                 // shortcut: CEF 158 actor UI dereferences missing tab metadata, remove GlicActorUi after the upstream child-browser fix
-                command.append_switch_with_value(Some(&CefString::from("disable-features")), Some(&CefString::from("Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,GlicActorUi,SpareRendererForSitePerProcess,BackForwardCache,UseEcoQoSForBackgroundProcess")));
+                command.append_switch_with_value(Some(&CefString::from("disable-features")), Some(&CefString::from("Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,GlicActorUi,SpareRendererForSitePerProcess,BackForwardCache,UseEcoQoSForBackgroundProcess,Prerender2,NoStatePrefetch")));
                 command.append_switch(Some(&CefString::from("disable-background-networking")));
                 command.append_switch_with_value(Some(&CefString::from("enable-features")), Some(&CefString::from("IntensiveWakeUpThrottling")));
                 command.append_switch(Some(&CefString::from("process-per-site")));
+                // shortcut: on macOS cookies use Chromium's fixed mock-keychain key so ad-hoc signed builds stop asking for Keychain access, remove once builds are Developer ID signed
+                #[cfg(target_os = "macos")]
+                command.append_switch(Some(&CefString::from("use-mock-keychain")));
                 let extensions = self.extensions.lock().unwrap();
                 if !extensions.is_empty() { command.append_switch_with_value(Some(&CefString::from("load-extension")), Some(&CefString::from(extensions.join(",").as_str()))); }
             }
         }
         fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
-            if let Some(registrar) = registrar { registrar.add_custom_scheme(Some(&CefString::from("inertial")), SchemeOptions::STANDARD.get_raw() | SchemeOptions::DISPLAY_ISOLATED.get_raw() | SchemeOptions::SECURE.get_raw() | SchemeOptions::CORS_ENABLED.get_raw() | SchemeOptions::FETCH_ENABLED.get_raw()); }
+            if let Some(registrar) = registrar { #[allow(clippy::unnecessary_cast)] let options = (SchemeOptions::STANDARD.get_raw() | SchemeOptions::DISPLAY_ISOLATED.get_raw() | SchemeOptions::SECURE.get_raw() | SchemeOptions::CORS_ENABLED.get_raw() | SchemeOptions::FETCH_ENABLED.get_raw()) as i32; registrar.add_custom_scheme(Some(&CefString::from("inertial")), options); }
         }
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> { Some(BrowserProcess::new()) }
         fn render_process_handler(&self) -> Option<RenderProcessHandler> { Some(self.renderer.clone()) }
@@ -3348,6 +3418,18 @@ wrap_browser_view_delegate! {
     impl ViewDelegate {}
     impl BrowserViewDelegate {
         fn browser_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
+        fn delegate_for_popup_browser_view(&self, _view: Option<&mut BrowserView>, _settings: Option<&BrowserSettings>, _client: Option<&mut Client>, is_devtools: i32) -> Option<BrowserViewDelegate> {
+            (is_devtools == 0 && cfg!(target_os = "macos")).then(ContentDelegate::new)
+        }
+        fn on_popup_browser_view_created(&self, view: Option<&mut BrowserView>, popup: Option<&mut BrowserView>, is_devtools: i32) -> i32 {
+            if is_devtools != 0 || !cfg!(target_os = "macos") { return 0; }
+            let (Some(view), Some(popup)) = (view, popup) else { return 0; };
+            let Some(window) = View::from(&*view).window() else { return 0; };
+            let mut child = View::from(&*popup);
+            child.set_visible(0);
+            window.add_child_view(Some(&mut child));
+            1
+        }
     }
 }
 
@@ -3355,6 +3437,7 @@ wrap_window_delegate! {
     struct MainWindow { ui: BrowserView }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size { Size { width: 1280, height: 820 } }
+        fn on_layout_changed(&self, _view: Option<&mut View>, _bounds: Option<&Rect>) { host::relayout(); }
     }
     impl PanelDelegate {}
     impl WindowDelegate {
@@ -3408,6 +3491,7 @@ wrap_window_delegate! {
             self.ui.browser().and_then(|b| b.host()).map(|h| h.try_close_browser()).unwrap_or(1)
         }
         fn can_resize(&self, _window: Option<&mut Window>) -> i32 { 1 }
+        fn with_standard_window_buttons(&self, _window: Option<&mut Window>) -> i32 { 1 }
         fn can_maximize(&self, _window: Option<&mut Window>) -> i32 { 1 }
         fn can_minimize(&self, _window: Option<&mut Window>) -> i32 { 1 }
         fn window_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
@@ -3430,6 +3514,7 @@ wrap_client! {
         fn keyboard_handler(&self) -> Option<KeyboardHandler> { (self.id != "external").then(|| Keyboard::new(self.id.clone())) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(Navigation::new(self.id.clone())) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(Downloads::new(self.id.clone())) }
+        fn find_handler(&self) -> Option<FindHandler> { Some(Finder::new(self.id.clone())) }
         fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, process: ProcessId, message: Option<&mut ProcessMessage>) -> i32 {
             if message.as_ref().is_some_and(|message| CefString::from(&message.name()).to_string() == "inertial.frame.closed") {
                 let identifier = browser.as_deref().map(|browser| browser.identifier());
@@ -3487,14 +3572,51 @@ wrap_download_handler! {
     struct Downloads { id: String }
     impl DownloadHandler {
         fn can_download(&self, _browser: Option<&mut Browser>, _url: Option<&CefString>, _method: Option<&CefString>) -> i32 { (self.id != "ui") as i32 }
-        fn on_before_download(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, _name: Option<&CefString>, _callback: Option<&mut BeforeDownloadCallback>) -> i32 {
+        fn on_before_download(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, name: Option<&CefString>, callback: Option<&mut BeforeDownloadCallback>) -> i32 {
             if let Some(item) = item { track_download(&self.id, browser, item); }
-            0
+            let (Some(callback), Some(name)) = (callback, name) else { return 0; };
+            let dir = platform::downloads_dir();
+            if std::fs::create_dir_all(&dir).is_err() { return 0; }
+            let path = download_target(&dir, &name.to_string());
+            callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
+            1
         }
-        fn on_download_updated(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, _callback: Option<&mut DownloadItemCallback>) {
-            if let Some(item) = item { track_download(&self.id, browser, item); }
+        fn on_download_updated(&self, browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, callback: Option<&mut DownloadItemCallback>) {
+            if let Some(item) = item {
+                let key = item.id();
+                DOWNLOAD_CALLBACKS.with(|callbacks| {
+                    let mut callbacks = callbacks.borrow_mut();
+                    match callback {
+                        Some(callback) if item.is_in_progress() != 0 => { callbacks.insert(key, callback.clone()); }
+                        _ => { callbacks.remove(&key); }
+                    }
+                });
+                track_download(&self.id, browser, item);
+            }
         }
     }
+}
+
+fn download_target(dir: &Path, suggested: &str) -> PathBuf {
+    let name = Path::new(suggested)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("download");
+    let base = Path::new(name);
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let extension = base
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let mut candidate = dir.join(name);
+    let mut n = 1;
+    while candidate.exists() {
+        candidate = dir.join(format!("{stem} ({n}){extension}"));
+        n += 1;
+    }
+    candidate
 }
 
 fn track_download(id: &str, browser: Option<&mut Browser>, item: &DownloadItem) {
@@ -3502,7 +3624,56 @@ fn track_download(id: &str, browser: Option<&mut Browser>, item: &DownloadItem) 
     let identifier = browser.map(|browser| browser.identifier());
     let download = item.id();
     let active = item.is_in_progress() != 0;
+    let path = CefString::from(&item.full_path()).to_string();
+    let name = Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| CefString::from(&item.suggested_file_name()).to_string());
+    let entry = crate::model::Download {
+        id: String::new(),
+        url: CefString::from(&item.url()).to_string(),
+        path,
+        name,
+        received: item.received_bytes(),
+        total: item.total_bytes(),
+        state: if item.is_complete() != 0 {
+            "complete"
+        } else if item.is_canceled() != 0 {
+            "canceled"
+        } else if item.is_interrupted() != 0 {
+            "interrupted"
+        } else {
+            "progress"
+        }
+        .into(),
+        time: crate::model::now_ms(),
+    };
     later(0, move |core| {
+        let ours = core
+            .download_ids
+            .entry(download)
+            .or_insert_with(|| crate::model::id("download"))
+            .clone();
+        let time = core
+            .model
+            .downloads
+            .iter()
+            .find(|d| d.id == ours)
+            .map_or(entry.time, |d| d.time);
+        let changed = core.model.upsert_download(crate::model::Download {
+            id: ours,
+            time,
+            ..entry
+        });
+        if changed {
+            core.emit_downloads();
+            core.changed();
+        } else if core
+            .downloads_emitted
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+        {
+            core.emit_downloads();
+        }
         if !core.current_browser(&id, identifier) || core.model.tab(&id).is_none() {
             return;
         }
@@ -3565,7 +3736,7 @@ wrap_life_span_handler! {
         fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
             if self.id != "ui" && self.id != "external" {
                 if let Some(browser) = browser.as_deref() {
-                    detach_child(browser);
+                    host::detach_child(browser);
                     let identifier = browser.identifier();
                     let id = self.id.clone();
                     let advance = CORE.with(|cell| {
@@ -3603,7 +3774,7 @@ wrap_life_span_handler! {
                     }
                 }
             }
-            0
+            if self.id != "ui" && self.id != "external" { host::DO_CLOSE } else { 0 }
         }
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             router().on_before_close(browser.as_deref().cloned());
@@ -3693,13 +3864,14 @@ wrap_life_span_handler! {
                 let Some(core) = slot.as_mut().filter(|core| !core.closing) else { return 1; };
                 let (Some(browser), Some(window), Some(client), Some(parent)) = (browser, window, client, core.window.as_ref()) else { return 1; };
                 if !core.current_browser(&self.id, Some(browser.identifier())) { return 1; }
-                let mut info = window.clone().set_as_child(parent.window_handle(), &core.rect);
-                info.style &= !WS_VISIBLE;
-                info.ex_style |= WS_EX_NOACTIVATE;
                 let foreground = disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
                 let opener = if self.id == "glance" { core.model.state.active_tab.as_deref().unwrap_or(&self.id) } else { &self.id };
                 let opener = opener.to_owned();
                 let Ok(id) = core.model.new_child_tab(&opener, &url, foreground) else { return 1; };
+                let Some(info) = host::popup_info(window, parent, &core.rect) else {
+                    later(0, |core| { let _ = core.sync(); core.changed(); });
+                    return 1;
+                };
                 let EnsureAction::Create(generation) = core.lifecycle.begin_ensure(&id, &url) else { return 1; };
                 *window = info;
                 *client = Some(BrowserClient::new(id.clone(), generation));
@@ -3827,6 +3999,17 @@ wrap_load_handler! {
     }
 }
 
+wrap_find_handler! {
+    struct Finder { id: String }
+    impl FindHandler {
+        fn on_find_result(&self, _browser: Option<&mut Browser>, _identifier: i32, count: i32, _rect: Option<&Rect>, active: i32, final_update: i32) {
+            if final_update == 0 { return; }
+            let id = self.id.clone();
+            later(0, move |core| core.emit("findResult", &json!({"id": id, "count": count, "active": active})));
+        }
+    }
+}
+
 wrap_display_handler! {
     struct Display { id: String }
     impl DisplayHandler {
@@ -3837,7 +4020,11 @@ wrap_display_handler! {
                 if !core.current_browser(&id, identifier) { return; }
                 if core.sleeping_placeholders.contains(&id) || core.error_tabs.contains(&id) { return; }
                 if id == "glance" { if let Some(glance) = &mut core.model.state.glance { glance.title = title; } }
-                else if let Some(tab) = core.model.tab_mut(&id) { tab.title = title; }
+                else if let Some(tab) = core.model.tab_mut(&id) {
+                    tab.title = title.clone();
+                    let url = tab.url.clone();
+                    if !core.model.agent_owned.contains(&id) { core.model.update_visit_title(&url, &title); }
+                }
                 core.changed();
             });
         }
@@ -3932,11 +4119,11 @@ wrap_focus_handler! {
 wrap_keyboard_handler! {
     struct Keyboard { id: String }
     impl KeyboardHandler {
-        fn on_pre_key_event(&self, browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os: Option<&mut cef::sys::MSG>, shortcut: Option<&mut i32>) -> i32 {
+        fn on_pre_key_event(&self, browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os: host::OsEvent<'_>, shortcut: Option<&mut i32>) -> i32 {
             let Some(event) = event else { return 0; };
             if event.type_ != KeyEventType::RAWKEYDOWN && event.type_ != KeyEventType::KEYDOWN { return 0; }
             let key = event.windows_key_code; let modifiers = event.modifiers;
-            let handled = (modifiers & 4 != 0 && matches!(key, 9 | 49..=57 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 12 == 12 && matches!(key, 67 | 83)) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
+            let handled = (modifiers & PRIMARY != 0 && matches!(key, 49..=57 | 68 | 76 | 84 | 87 | 219 | 221)) || (modifiers & 4 != 0 && key == 9) || panel_shortcut(key, modifiers).is_some() || (modifiers & (PRIMARY | 8) == PRIMARY | 8 && matches!(key, 67 | 83)) || page_key(key, modifiers) || (key == 27 && (modifiers & 2 != 0 || CORE.with(|cell| cell.try_borrow().ok().is_some_and(|core| core.as_ref().is_some_and(|core| core.model.state.glance.is_some())))));
             if !handled { return 0; }
             if let Some(shortcut) = shortcut { *shortcut = 1; }
             let id = self.id.clone();
@@ -4021,7 +4208,39 @@ wrap_request_handler! {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn toggle_sidebar() {
+    later(0, |core| core.shortcut(67, PRIMARY | 8));
+}
+
+#[cfg(target_os = "macos")]
+fn open_settings() {
+    later(0, |core| {
+        core.focus_ui();
+        core.emit("openPanel", &json!({ "panel": "settings" }));
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn open_urls(urls: Vec<String>) {
+    let urls: Vec<String> = urls
+        .iter()
+        .filter_map(|url| launch::normalize_url(url))
+        .collect();
+    later(0, move |core| core.open_external_urls(urls));
+}
+
+#[cfg(target_os = "macos")]
+fn quit() {
+    later(0, |core| match core.window.clone() {
+        Some(window) => window.close(),
+        None => quit_message_loop(),
+    });
+}
+
 pub fn run() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let _library = platform::load_cef()?;
     let entry_ms = platform::process_age_ms();
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = cef::args::Args::new();
@@ -4036,6 +4255,8 @@ pub fn run() -> Result<(), String> {
     if exit >= 0 {
         std::process::exit(exit);
     }
+    #[cfg(target_os = "macos")]
+    platform::setup_app(quit, toggle_sidebar, open_settings, open_urls)?;
     let browser_ms = platform::process_age_ms();
     let launch_urls = launch::launch_urls();
     let Some(_instance) = platform::SingleInstance::acquire()? else {
@@ -4121,6 +4342,53 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_targets_stay_in_the_folder_and_get_unique_names() {
+        let dir = std::env::temp_dir().join(format!("inertial-downloads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(download_target(&dir, "report.pdf"), dir.join("report.pdf"));
+        std::fs::write(dir.join("report.pdf"), b"x").unwrap();
+        std::fs::write(dir.join("report (1).pdf"), b"x").unwrap();
+        assert_eq!(
+            download_target(&dir, "report.pdf"),
+            dir.join("report (2).pdf")
+        );
+        assert_eq!(
+            download_target(&dir, "../../escape.txt"),
+            dir.join("escape.txt")
+        );
+        assert_eq!(download_target(&dir, ""), dir.join("download"));
+        assert_eq!(download_target(&dir, ".."), dir.join("download"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn panel_shortcuts_follow_each_platform() {
+        assert_eq!(
+            panel_shortcut(HISTORY_KEY.0, HISTORY_KEY.1),
+            Some("history")
+        );
+        assert_eq!(
+            panel_shortcut(DOWNLOADS_KEY.0, DOWNLOADS_KEY.1),
+            Some("downloads")
+        );
+        assert_eq!(panel_shortcut(HISTORY_KEY.0, HISTORY_KEY.1 | 2), None);
+        assert_eq!(panel_shortcut(76, PRIMARY), None);
+    }
+
+    #[test]
+    fn page_keys_are_ours_only_on_macos() {
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(page_key(80, PRIMARY), mac);
+        assert_eq!(page_key(187, PRIMARY | 2), mac);
+        assert_eq!(page_key(73, PRIMARY | 8), mac);
+        assert!(!page_key(73, PRIMARY));
+        assert_eq!(page_key(70, PRIMARY), mac);
+        assert_eq!(page_key(71, PRIMARY | 2), mac);
+        assert!(!page_key(80, 0));
+        assert!(!page_key(49, PRIMARY));
+    }
 
     #[test]
     fn session_save_has_a_maximum_delay_under_continuous_changes() {

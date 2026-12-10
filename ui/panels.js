@@ -1,8 +1,10 @@
 import { WORKSPACE_ICONS, createFavicon, createIcon } from "./icons.js";
+import { IS_MAC, keyLabel } from "./platform.js";
 
 let currentOverlay = null;
 let lastState = null;
 let lastMods = [];
+let lastDownloads = [];
 let sendFn = () => {};
 let handlers = {};
 
@@ -32,6 +34,15 @@ export function syncPanelsState(state) {
   lastState = state;
   if (currentOverlay?.type === "settings") {
     renderSettingsBody(currentOverlay.body, state);
+  } else if (currentOverlay?.type === "bookmarks") {
+    renderBookmarksBody(currentOverlay.body, state);
+  }
+}
+
+export function syncPanelsDownloads(downloads) {
+  lastDownloads = Array.isArray(downloads) ? downloads : [];
+  if (currentOverlay?.type === "downloads") {
+    renderDownloadsBody(currentOverlay.body, lastDownloads);
   }
 }
 
@@ -167,6 +178,9 @@ export function openPalette(state, initialQuery = "", options = {}) {
 
   let selectedIndex = 0;
   let items = [];
+  let history = { query: "", visits: [] };
+  let historyRequest = 0;
+  let historyTimer = 0;
 
   const workspaceMap = new Map((state?.workspaces || []).map((w) => [w.id, w]));
 
@@ -320,6 +334,44 @@ export function openPalette(state, initialQuery = "", options = {}) {
       }
     }
 
+    for (const b of lastState?.bookmarks || []) {
+      if (out.length >= MAX_PALETTE_ITEMS) break;
+      if (ql && !(b.title || "").toLowerCase().includes(ql) && !(b.url || "").toLowerCase().includes(ql)) continue;
+      out.push({
+        kind: "bookmark",
+        tab: b,
+        title: b.title || b.url,
+        subtitle: b.url,
+        badge: "Bookmark",
+        run: () => sendFn({ cmd: "bookmark.open", id: b.id })
+      });
+    }
+
+    const prefix = history.query.toLowerCase();
+    if (ql && prefix && ql.includes(prefix)) {
+      const shown = new Set(out.map((item) => item.subtitle));
+      for (const v of history.visits) {
+        if (out.length >= MAX_PALETTE_ITEMS) break;
+        if (shown.has(v.url)) continue;
+        if (!(v.title || "").toLowerCase().includes(ql) && !(v.url || "").toLowerCase().includes(ql)) continue;
+        shown.add(v.url);
+        out.push({
+          kind: "history",
+          icon: "history",
+          title: v.title || v.url,
+          subtitle: v.url,
+          badge: "History",
+          run: () => {
+            if (isNewTabMode || !lastState?.activeTab) {
+              sendFn({ cmd: "tab.new", url: v.url, workspace: lastState?.activeWorkspace });
+            } else {
+              sendFn({ cmd: "nav.go", id: lastState.activeTab, url: v.url });
+            }
+          }
+        });
+      }
+    }
+
     const cmds = buildCommands().filter((c) => {
       if (!ql) return true;
       return c.title.toLowerCase().includes(ql) || c.subtitle.toLowerCase().includes(ql);
@@ -358,7 +410,7 @@ export function openPalette(state, initialQuery = "", options = {}) {
       row.setAttribute("aria-selected", String(idx === selectedIndex));
       if (idx === selectedIndex) row.classList.add("selected");
 
-      if (item.kind === "tab") {
+      if (item.kind === "tab" || item.kind === "bookmark") {
         row.appendChild(createFavicon(item.tab.favicon, item.tab.title, item.tab.url, "palette-icon"));
       } else {
         const ic = document.createElement("span");
@@ -387,7 +439,7 @@ export function openPalette(state, initialQuery = "", options = {}) {
       } else if (item.shortcut) {
         const sc = document.createElement("span");
         sc.className = "palette-kbd";
-        sc.textContent = item.shortcut;
+        sc.textContent = keyLabel(item.shortcut);
         row.appendChild(sc);
       }
 
@@ -427,9 +479,23 @@ export function openPalette(state, initialQuery = "", options = {}) {
     }
   };
 
+  const refreshHistory = () => {
+    clearTimeout(historyTimer);
+    const q = input.value.trim();
+    if (!q) return;
+    historyTimer = setTimeout(async () => {
+      const mine = ++historyRequest;
+      const visits = await sendFn({ cmd: "history.query", text: q, limit: 8 });
+      if (mine !== historyRequest || !dialog.isConnected) return;
+      history = { query: q, visits: Array.isArray(visits) ? visits : [] };
+      renderList();
+    }, 120);
+  };
+
   input.addEventListener("input", () => {
     selectedIndex = 0;
     renderList();
+    refreshHistory();
   });
 
   dialog.addEventListener("keydown", (ev) => {
@@ -468,6 +534,7 @@ export function openPalette(state, initialQuery = "", options = {}) {
   });
 
   renderList();
+  refreshHistory();
   input.focus();
   input.select();
 }
@@ -574,7 +641,9 @@ function renderSettingsBody(body, state) {
   });
   addRow(
     "Agent Control",
-    "Allow local CLI agents to connect via authenticated Windows named pipe.",
+    IS_MAC
+      ? "Allow local CLI agents to connect through an authenticated local socket."
+      : "Allow local CLI agents to connect via authenticated Windows named pipe.",
     agentSwitch
   );
 
@@ -606,7 +675,7 @@ function renderSettingsBody(body, state) {
   batSelect.className = "field-select";
   batSelect.setAttribute("aria-label", "Battery saver behaviour");
   for (const [val, label] of [
-    ["auto", "Auto (follow Windows)"],
+    ["auto", IS_MAC ? "Auto (follow Low Power Mode)" : "Auto (follow Windows)"],
     ["always", "Always on"],
     ["never", "Never"]
   ]) {
@@ -639,7 +708,7 @@ function renderSettingsBody(body, state) {
   reduceLabel.appendChild(reduceTxt);
   addRow(
     "Reduce Animations on Battery Saver",
-    "Disable UI motion transitions while Windows battery saver is active.",
+    IS_MAC ? "Disable UI motion transitions while Low Power Mode is on." : "Disable UI motion transitions while Windows battery saver is active.",
     reduceLabel
   );
 
@@ -691,7 +760,9 @@ function renderModsBody(body, mods) {
   body.textContent = "";
   const desc = document.createElement("p");
   desc.className = "modal-note";
-  desc.textContent = "CSS files in %APPDATA%\\Inertial\\mods\\ apply live to the browser chrome.";
+  desc.textContent = IS_MAC
+    ? "CSS files in ~/Library/Application Support/Inertial/mods/ apply to the browser chrome."
+    : "CSS files in %APPDATA%\\Inertial\\mods\\ apply live to the browser chrome.";
   body.appendChild(desc);
 
   if (!mods.length) {
@@ -739,6 +810,212 @@ function renderModsBody(body, mods) {
   if (refocusBtn) {
     refocusBtn.focus({ preventScroll: true });
   }
+}
+
+function renderBookmarksBody(body, state) {
+  body.textContent = "";
+  const bookmarks = state?.bookmarks || [];
+  if (!bookmarks.length) {
+    const empty = document.createElement("div");
+    empty.className = "modal-empty";
+    empty.textContent = `No bookmarks yet. Press ${keyLabel("Ctrl+D")} or the star to bookmark the current page.`;
+    body.appendChild(empty);
+    return;
+  }
+  for (const bookmark of bookmarks) {
+    const { row } = listRow(
+      createFavicon(bookmark.favicon, bookmark.title, bookmark.url, "palette-icon"),
+      bookmark.title || bookmark.url,
+      bookmark.url,
+      () => {
+        sendFn({ cmd: "bookmark.open", id: bookmark.id });
+        closeOverlay(false);
+      }
+    );
+    row.appendChild(rowButton("trash", "Remove bookmark", () => sendFn({ cmd: "bookmark.remove", id: bookmark.id })));
+    body.appendChild(row);
+  }
+}
+
+export function openBookmarks() {
+  const { dialog, body, closeBtn } = makePanelShell("Bookmarks", "book");
+  const entry = mountOverlay("bookmarks", dialog);
+  entry.body = body;
+  renderBookmarksBody(body, lastState);
+  closeBtn.focus();
+}
+
+function formatBytes(bytes) {
+  if (!(bytes > 0)) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const power = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / 1024 ** power;
+  return `${value >= 10 || power === 0 ? Math.round(value) : value.toFixed(1)} ${units[power]}`;
+}
+
+function listRow(faviconSource, titleText, detailText, onOpen) {
+  const row = document.createElement("div");
+  row.className = "mod-row";
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "bookmark-open";
+  if (faviconSource) open.appendChild(faviconSource);
+  const info = document.createElement("div");
+  info.className = "mod-info";
+  const name = document.createElement("div");
+  name.className = "mod-name";
+  name.textContent = titleText;
+  const detail = document.createElement("code");
+  detail.className = "mod-preview";
+  detail.textContent = detailText;
+  info.appendChild(name);
+  info.appendChild(detail);
+  open.appendChild(info);
+  if (onOpen) open.addEventListener("click", onOpen);
+  else open.disabled = true;
+  row.appendChild(open);
+  return { row, info };
+}
+
+function rowButton(icon, label, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "icon-btn";
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+  btn.appendChild(createIcon(icon));
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
+function renderHistoryList(list, visits) {
+  list.textContent = "";
+  if (!visits.length) {
+    const empty = document.createElement("div");
+    empty.className = "modal-empty";
+    empty.textContent = "No history.";
+    list.appendChild(empty);
+    return;
+  }
+  for (const visit of visits) {
+    const when = new Date(visit.time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    const { row } = listRow(
+      createFavicon("", visit.title, visit.url, "palette-icon"),
+      visit.title || visit.url,
+      `${when} · ${visit.url}`,
+      () => {
+        sendFn({ cmd: "tab.new", url: visit.url });
+        closeOverlay(false);
+      }
+    );
+    row.appendChild(rowButton("trash", "Remove from history", () => {
+      sendFn({ cmd: "history.remove", url: visit.url });
+      row.remove();
+    }));
+    list.appendChild(row);
+  }
+}
+
+export function openHistory() {
+  const { dialog, body } = makePanelShell("History", "history");
+  mountOverlay("history", dialog);
+  const search = document.createElement("input");
+  search.type = "search";
+  search.className = "field-input";
+  search.placeholder = "Search history";
+  search.setAttribute("aria-label", "Search history");
+  const clear = document.createElement("button");
+  clear.type = "button";
+  clear.className = "btn-secondary";
+  clear.textContent = "Clear history";
+  const list = document.createElement("div");
+  body.appendChild(search);
+  body.appendChild(list);
+  body.appendChild(clear);
+  let request = 0;
+  const refresh = async () => {
+    const mine = ++request;
+    const visits = await sendFn({ cmd: "history.query", text: search.value.trim(), limit: 300 });
+    if (mine === request) renderHistoryList(list, Array.isArray(visits) ? visits : []);
+  };
+  let timer = 0;
+  search.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(refresh, 150);
+  });
+  clear.addEventListener("click", () => {
+    if (clear.dataset.confirm !== "1") {
+      clear.dataset.confirm = "1";
+      clear.textContent = "Click again to clear all history";
+      return;
+    }
+    sendFn({ cmd: "history.clear" });
+    renderHistoryList(list, []);
+    delete clear.dataset.confirm;
+    clear.textContent = "Clear history";
+  });
+  refresh();
+  search.focus();
+}
+
+function downloadStatus(download) {
+  if (download.state === "progress") {
+    const total = download.total > 0 ? formatBytes(download.total) : "unknown size";
+    return `${formatBytes(download.received)} of ${total}`;
+  }
+  if (download.state === "complete") return `${formatBytes(download.total || download.received)} · Done`;
+  return download.state === "canceled" ? "Canceled" : "Interrupted";
+}
+
+function renderDownloadsBody(body, downloads) {
+  body.textContent = "";
+  if (!downloads.length) {
+    const empty = document.createElement("div");
+    empty.className = "modal-empty";
+    empty.textContent = "No downloads.";
+    body.appendChild(empty);
+    return;
+  }
+  for (const download of downloads) {
+    const done = download.state === "complete";
+    const { row, info } = listRow(
+      null,
+      download.name || download.url,
+      downloadStatus(download),
+      done ? () => sendFn({ cmd: "downloads.open", id: download.id }) : null
+    );
+    if (download.state === "progress") {
+      const bar = document.createElement("progress");
+      bar.className = "download-progress";
+      bar.max = 100;
+      if (download.total > 0) bar.value = Math.round((download.received / download.total) * 100);
+      bar.setAttribute("aria-label", `${download.name} progress`);
+      info.appendChild(bar);
+      row.appendChild(rowButton("close", "Cancel download", () => sendFn({ cmd: "downloads.cancel", id: download.id })));
+    } else if (done) {
+      row.appendChild(rowButton("folderOpen", IS_MAC ? "Show in Finder" : "Show in folder", () => sendFn({ cmd: "downloads.show", id: download.id })));
+    }
+    body.appendChild(row);
+  }
+  if (downloads.some((d) => d.state !== "progress")) {
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "btn-secondary";
+    clear.textContent = "Clear finished";
+    clear.addEventListener("click", () => sendFn({ cmd: "downloads.clear" }));
+    body.appendChild(clear);
+  }
+}
+
+export function openDownloads() {
+  const { dialog, body, closeBtn } = makePanelShell("Downloads", "download");
+  const entry = mountOverlay("downloads", dialog);
+  entry.body = body;
+  renderDownloadsBody(body, lastDownloads);
+  sendFn({ cmd: "downloads.list" }).then((downloads) => {
+    if (Array.isArray(downloads)) syncPanelsDownloads(downloads);
+  });
+  closeBtn.focus();
 }
 
 export function openMods(mods = null) {

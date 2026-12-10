@@ -1128,6 +1128,30 @@
         break;
       }
 
+      case "tab.mute": {
+        const tab = findTab(msg.id);
+        if (!tab) return;
+        tab.muted = !tab.muted;
+        scheduleStateEmit();
+        break;
+      }
+
+      case "history.query": {
+        const q = String(msg.text || "").toLowerCase();
+        return [
+          { url: "https://doc.rust-lang.org/book/", title: "The Rust Programming Language", time: Date.now() - 3600000 },
+          { url: "https://developer.mozilla.org/en-US/docs/Web/CSS", title: "CSS: Cascading Style Sheets", time: Date.now() - 7200000 }
+        ].filter((v) => !q || v.title.toLowerCase().includes(q) || v.url.includes(q)).slice(0, msg.limit || 300);
+      }
+
+      case "tab.find": {
+        const found = msg.text ? 3 : 0;
+        setTimeout(function () {
+          window.__inertialEmit("findResult", { id: msg.id, count: found, active: found ? 1 : 0 });
+        }, 0);
+        break;
+      }
+
       case "tab.pin": {
         const tab = findTab(msg.id);
         if (!tab) return;
@@ -1584,7 +1608,7 @@
 
   window.inertial = {
     send: function (msg) {
-      handleCommand(msg);
+      return Promise.resolve(handleCommand(msg));
     },
     on: function (event, handler) {
       if (typeof handler !== "function") {

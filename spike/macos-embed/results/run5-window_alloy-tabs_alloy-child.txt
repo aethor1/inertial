@@ -1,0 +1,74 @@
+[spike   2184 ms] --load-extension=spike/macos-embed/test-extension
+[spike   2348 ms] context initialized
+[spike   2490 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   2532 ms] ui on_after_created id=1 style=ALLOY
+[spike   2538 ms] ui got focus
+[spike   2562 ms] cef initialized
+[spike   2801 ms] ui got focus
+[spike   2890 ms] ui key down windows_key_code=72 modifiers=0
+[spike   2891 ms] ui key down windows_key_code=69 modifiers=0
+[spike   2985 ms] ui got focus
+[spike   3069 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   3248 ms] ui load end status=200
+[spike   3362 ms] config: window=ALLOY tabs=ALLOY host=child hold=false
+[spike   3369 ms] A on_after_created id=2 style=ALLOY
+[spike   3371 ms] A got focus
+[spike   3371 ms] create tab A at (260,40 340x300)
+[spike   3376 ms] B on_after_created id=3 style=ALLOY
+[spike   3377 ms] B got focus
+[spike   3378 ms] create tab B at (620,40 340x300)
+[spike   3380 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   3380 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   3380 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   3393 ms] A load end status=200
+[spike   3459 ms] B load end status=200
+[spike   4119 ms] B key down windows_key_code=91 modifiers=1152
+[spike   6379 ms] ui actual runtime style: Some("ALLOY")
+[spike   6379 ms] A actual runtime style: Some("ALLOY")
+[spike   6379 ms] B actual runtime style: Some("ALLOY")
+[spike   6379 ms] A child bounds=(0,0 1000x668) visible=1 drawn=1
+[spike   6379 ms] B child bounds=(0,0 1000x668) visible=1 drawn=1
+[spike   6380 ms] NSApp windows: 1
+[spike   6381 ms] A after set_bounds(260,360 340x280): child bounds=(260,360 340x280) visible=1 drawn=1
+[spike   6384 ms] B after hide: child bounds=(0,0 1000x668) visible=0 drawn=0
+[spike   6384 ms] B after show: child bounds=(0,0 1000x668) visible=1 drawn=1
+[spike   6385 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   6385 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   6385 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike   7885 ms] closing B with close_browser(1)
+[spike   7885 ms] B do_close -> 1
+[spike  10387 ms] after closing B: window valid=1 B=child bounds=(0,0 1000x668) visible=1 drawn=1
+[spike  10409 ms] C on_after_created id=4 style=ALLOY
+[spike  10413 ms] C got focus
+[spike  10413 ms] create tab C at (620,40 340x300)
+[spike  10418 ms] C navigating to https://example.com/ for the extension check
+[spike  10422 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike  10422 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike  10422 ms] window layout (0,0 1000x668) -> ui bounds (0,0 1000x668)
+[spike  13898 ms] C input Example Domain
+[spike  14011 ms] C input EXT RAN in example.com
+[spike  14012 ms] C load end status=200
+[spike  14013 ms] C input EXT RAN in example.com
+[spike  14419 ms] C actual runtime style: Some("ALLOY") child bounds=(0,0 1000x668) visible=1 drawn=1
+[spike  14420 ms] main menu: 1 items ["spike(0)"]
+[spike  14420 ms] SCRIPTED CHECKS DONE, closing the window in 1 s
+[spike  15421 ms] can_close: closing 3 tabs
+[spike  15421 ms] A do_close -> 1
+[spike  15421 ms] B do_close -> 1
+[spike  15421 ms] C do_close -> 1
+[spike  15421 ms] ui do_close -> 0
+[spike  15421 ms] can_close: closing 3 tabs
+[spike  15421 ms] A do_close -> 1
+[spike  15421 ms] B do_close -> 1
+[spike  15421 ms] C do_close -> 1
+[spike  15442 ms] ui on_before_close
+[spike  15447 ms] A on_before_close
+[spike  15447 ms] A removed from window
+[spike  15449 ms] B on_before_close
+[spike  15449 ms] B removed from window
+[spike  15454 ms] C on_before_close
+[spike  15454 ms] C removed from window
+[spike  15455 ms] window destroyed
+[spike  15455 ms] all browsers closed and window gone, quitting message loop
+[spike  15460 ms] message loop exited
+[spike  15533 ms] shutdown done

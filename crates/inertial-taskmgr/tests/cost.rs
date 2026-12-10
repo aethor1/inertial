@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use inertial_taskmgr::Sampler;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

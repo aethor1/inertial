@@ -23,7 +23,8 @@ Windows 11 x64 browser. Rust shell around CEF (Chromium Embedded Framework, Chro
 
 ## Shortcuts (registered at browser level, they beat the page)
 - Ctrl+] next workspace, Ctrl+[ previous workspace (wraps).
-- Ctrl+T new tab, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab next/prev tab in workspace, Ctrl+L focus url, Ctrl+Shift+T reopen closed, Ctrl+Alt+C toggle compact mode, Ctrl+Alt+S split with next tab, Shift+Esc task manager, Ctrl+1..9 workspace N.
+- Ctrl+T new tab, Ctrl+W close, Ctrl+D bookmark or unbookmark the page, Ctrl+H history (Cmd+Y on macOS), Ctrl+J downloads (Option+Cmd+L on macOS), Ctrl+Tab / Ctrl+Shift+Tab next/prev tab in workspace, Ctrl+L focus url, Ctrl+Shift+T reopen closed, Ctrl+Alt+C toggle compact mode, Ctrl+Alt+S split with next tab, Shift+Esc task manager, Ctrl+1..9 workspace N. Clicking a tab's speaker icon mutes or unmutes it.
+- macOS only (Alloy-style tabs have no Chrome accelerators; Windows tabs keep Chrome's own): Cmd+P print, Cmd+= / Cmd+- / Cmd+0 zoom in, out, reset (Chromium remembers zoom per host), Option+Cmd+I developer tools, Cmd+F find in page (a bar under the address bar; in compact mode the sidebar peeks while it has focus), Cmd+G / Shift+Cmd+G next / previous match. The find bar closes when the active tab changes.
 
 ## Crates / ownership
 | Path | Owner | What |
@@ -38,15 +39,16 @@ Windows 11 x64 browser. Rust shell around CEF (Chromium Embedded Framework, Chro
 UI → core: `window.inertial.send({cmd, ...args})` (implemented via CEF message router / `cefQuery`).
 Core → UI: `window.inertial.on(event, handler)`; core calls `window.__inertialEmit(event, data)`.
 
-Commands: `tab.new {url?, workspace?}`, `tab.activate {id}`, `tab.close {id}`, `tab.move {id, index, folder?, workspace?}`, `tab.pin {id, pinned}`, `tab.sleep {id}`, `tab.wake {id}`, `nav.go {id, url}`, `nav.back {id}`, `nav.forward {id}`, `nav.reload {id}`, `workspace.switch {id}`, `workspace.next`, `workspace.prev`, `workspace.create {name, icon, theme}`, `workspace.update {id, ...}`, `workspace.delete {id}`, `essential.add {tabId}`, `essential.open {id}`, `essential.remove {id}`, `folder.create {name, workspace}`, `folder.update {id, name?, collapsed?}`, `folder.delete {id}`, `split.open {tabIds, layout}`, `split.close`, `split.resize {ratios}`, `glance.open {url}`, `glance.close`, `glance.expand`, `compact.toggle`, `mods.list`, `mods.toggle {file, enabled}`, `settings.set {key, value}`, `agent.toggle {enabled}`, `taskmgr.subscribe {on}`, `taskmgr.kill {pid}`, `ui.layout {sidebarWidth, compact, contentRect}`.
+Commands: `tab.new {url?, workspace?}`, `tab.activate {id}`, `tab.close {id}`, `tab.move {id, index, folder?, workspace?}`, `tab.pin {id, pinned}`, `tab.sleep {id}`, `tab.wake {id}`, `tab.mute {id}` (toggles), `tab.zoom {id, dir: "in"|"out"|"reset"}`, `tab.print {id}`, `tab.devtools {id}` (toggles), `tab.find {id, text, forward?, next?}` (empty text stops and clears), `nav.go {id, url}`, `nav.back {id}`, `nav.forward {id}`, `nav.reload {id}`, `workspace.switch {id}`, `workspace.next`, `workspace.prev`, `workspace.create {name, icon, theme}`, `workspace.update {id, ...}`, `workspace.delete {id}`, `essential.add {tabId}`, `essential.open {id}`, `essential.remove {id}`, `bookmark.toggle {tabId}`, `bookmark.open {id}`, `bookmark.remove {id}`, `history.query {text?, limit?}` (returns visits, newest first), `history.remove {url}`, `history.clear`, `downloads.list`, `downloads.cancel {id}`, `downloads.open {id}`, `downloads.show {id}`, `downloads.clear`, `folder.create {name, workspace}`, `folder.update {id, name?, collapsed?}`, `folder.delete {id}`, `split.open {tabIds, layout}`, `split.close`, `split.resize {ratios}`, `glance.open {url}`, `glance.close`, `glance.expand`, `compact.toggle`, `mods.list`, `mods.toggle {file, enabled}`, `settings.set {key, value}`, `agent.toggle {enabled}`, `taskmgr.subscribe {on}`, `taskmgr.kill {pid}`, `ui.layout {sidebarWidth, compact, contentRect}`.
 
-Events: `state` (full State below, sent on every change, debounced 16 ms), `taskmgr` (TaskSnapshot every 1 s while subscribed), `mods` (list of `{file, enabled, css}`), `power` (`{onBattery, batterySaver, percent}`).
+Events: `state` (full State below, sent on every change, debounced 16 ms), `downloads` (list of `{id, url, path, name, received, total, state: "progress"|"complete"|"canceled"|"interrupted", time}`, on state changes and at most every 250 ms during progress), `openPanel` (`{panel: "history"|"downloads"|"settings"}` from the shortcuts and, on macOS, the app menu's Settings… item, Cmd+,), `taskmgr` (TaskSnapshot every 1 s while subscribed), `mods` (list of `{file, enabled, css}`), `power` (`{onBattery, batterySaver, percent}`), `find` (`{next?, forward?}`, opens the find bar or moves to the next match), `findResult` (`{id, count, active}`).
 
 ```ts
 State = {
   activeWorkspace: string,
   workspaces: [{id, name, icon, theme: {accent, gradient: string[], grain, mode}}],
   essentials: [{id, url, title, favicon}],
+  bookmarks: [{id, url, title, favicon}],
   folders: [{id, workspace, name, collapsed, parent?}],
   tabs: [{id, workspace, folder?, pinned, url, title, favicon, loading, audible, muted,
           sleep: "live"|"throttled"|"frozen"|"discarded", lastActive: number}],
@@ -111,6 +113,7 @@ CPU/IO/memory from Win32 (`GetProcessTimes`, `GetProcessMemoryInfo`/`PROCESS_MEM
 - `inertial` CLI (crate `inertial-cli`), output is compact text by default, `--json` for JSON:
   - `inertial see [--tab ID]` → url, title, then readable text of the active (or given) tab, trimmed to `--max-chars` (default 6000); `--interactive` lists clickable/editable elements as `[n] role "label"`.
   - `inertial tabs` → one line per tab `id  workspace  sleep  title  url`.
+  - `inertial bookmarks` → `title  url` per bookmark; `inertial history [QUERY] [--limit 50]` → `title  url` per visit, newest first; `inertial downloads` → `state  name  path` per download. Read-only.
   - `inertial open URL [--new-window]` → creates an agent-owned window in the hidden `Agents` workspace, prints its tab id.
   - `inertial click N | type N "text" | key "Enter" | scroll dy | goto URL | eval JS | wait-for SELECTOR` against a tab (`--tab`).
   - `inertial shot [--tab] [-o file.png]` screenshot on demand only.
@@ -119,11 +122,11 @@ CPU/IO/memory from Win32 (`GetProcessTimes`, `GetProcessMemoryInfo`/`PROCESS_MEM
 - Agent windows never steal focus and are exempt from sleeping while agent-owned.
 
 ## Storage
-`%LOCALAPPDATA%\Inertial\` → `profile\` (CEF cache/cookies/extensions), `session.json` (State minus live fields, written atomically on change, debounced 1 s), `sleep-history.json`, `settings.json`, `agent.token`. `%APPDATA%\Inertial\mods\` for user CSS.
+`%LOCALAPPDATA%\Inertial\` → `profile\` (CEF cache/cookies/extensions), `history.json` (one entry per URL `{url, title, time}`, newest first, at most 5000; http, https and file URLs of non-agent tabs), `downloads.json` (last 200 downloads; files are saved to the user's Downloads folder with ` (n)` suffixes on name clashes), `session.json` (State minus live fields, written atomically on change, debounced 1 s), `sleep-history.json`, `settings.json`, `agent.token`. `%APPDATA%\Inertial\mods\` for user CSS.
 
 ## Startup path (boot speed)
 The mutex and URL-forwarding launch pipe are scoped to the user SID plus a stable FNV-1a 64-bit hash of the canonical, lowercased data directory (`INERTIAL_DATA_DIR`, then `INERTIAL_HOME`, then the default); launches for the same profile forward to its existing window, while different profiles run independently.
-Single-instance check via named mutex → read session.json → create the window and UI view immediately with a cached first-paint HTML → create only the active tab's browser → everything else (extensions warm-up, sleep engine, taskmgr) after first paint. CEF switches: `--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion` (occlusion is handled by us), `--disable-background-networking`, `--enable-features=IntensiveWakeUpThrottling,BackForwardCache`, `--renderer-process-limit` unset, `--process-per-site`.
+Single-instance check via named mutex → read session.json → create the window and UI view immediately with a cached first-paint HTML → create only the active tab's browser → everything else (extensions warm-up, sleep engine, taskmgr) after first paint. CEF switches: `--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,Prerender2,NoStatePrefetch` (occlusion is handled by us; no background prerendering), `--disable-background-networking`, `--enable-features=IntensiveWakeUpThrottling,BackForwardCache`, `--renderer-process-limit` unset, `--process-per-site`.
 
 ## Release
 `cargo build --release`, `scripts/package.ps1` assembles `dist/Inertial/` (exe + CEF runtime + ui/), and an Inno Setup script `installer/inertial.iss` builds `Inertial-Setup-x64.exe`. GitHub Actions `windows-latest` workflow builds on tag `v*` and attaches the installer to the release.

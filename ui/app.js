@@ -1,14 +1,19 @@
 import { createFavicon, createIcon } from "./icons.js";
 import { closeMenu, openMenu } from "./menu.js";
+import { IS_MAC, keyLabel } from "./platform.js";
 import {
   closeOverlay,
   initPanels,
   isOverlayOpen,
+  openBookmarks,
+  openDownloads,
+  openHistory,
   openMods,
   openPalette,
   openPromptDialog,
   openSettings,
   openWorkspaceDialog,
+  syncPanelsDownloads,
   syncPanelsMods,
   syncPanelsState
 } from "./panels.js";
@@ -92,6 +97,8 @@ const el = {
   btnBack: document.getElementById("btn-back"),
   btnForward: document.getElementById("btn-forward"),
   btnReload: document.getElementById("btn-reload"),
+  btnBookmark: document.getElementById("btn-bookmark"),
+  btnBookmarks: document.getElementById("btn-bookmarks"),
   urlBarBtn: document.getElementById("url-bar-btn"),
   urlBarIcon: document.getElementById("url-bar-icon"),
   urlBarText: document.getElementById("url-bar-text"),
@@ -105,8 +112,9 @@ const el = {
 
 function send(msg) {
   if (window.inertial && typeof window.inertial.send === "function") {
-    window.inertial.send(msg);
+    return window.inertial.send(msg);
   }
+  return Promise.resolve(null);
 }
 
 function activeWorkspaceObj() {
@@ -269,6 +277,15 @@ function applyMods(mods) {
   syncPanelsMods(modsList);
 }
 
+function menuCoversContent(menuRoot, r) {
+  const margin = 8;
+  return [...menuRoot.querySelectorAll(".menu-panel")].some((panel) => {
+    const p = panel.getBoundingClientRect();
+    return p.left - margin < r.x + r.width && p.right + margin > r.x &&
+      p.top - margin < r.y + r.height && p.bottom + margin > r.y;
+  });
+}
+
 function clipRectLeft(r, minX) {
   if (!r || r.width <= 0 || r.height <= 0) return null;
   if (r.x >= minX) return r;
@@ -286,14 +303,18 @@ function flushLayout(force = false) {
   const rect = el.content.getBoundingClientRect();
   const compact = Boolean(state?.compact);
   const peeking = compact && document.body.classList.contains("sidebar-peek");
-  const minX = peeking ? Math.round(sidebarWidth + 16) : -Infinity;
+  const minX = peeking
+    ? Math.round(sidebarWidth + 16)
+    : compact
+      ? Math.round(el.hotzone.getBoundingClientRect().width)
+      : -Infinity;
   let contentRect = {
     x: Math.round(rect.x),
     y: Math.round(rect.y),
     width: Math.round(rect.width),
     height: Math.round(rect.height)
   };
-  if (peeking) {
+  if (compact) {
     const clipped = clipRectLeft(contentRect, minX);
     if (clipped) contentRect = clipped;
   }
@@ -301,7 +322,7 @@ function flushLayout(force = false) {
   const menuRoot = document.getElementById("menu-root");
   const overlayOpen = Boolean(
     (overlayRoot && !overlayRoot.hidden) ||
-    (menuRoot && !menuRoot.hidden)
+    (menuRoot && !menuRoot.hidden && menuCoversContent(menuRoot, contentRect))
   );
   const splitRects = {};
   if (!el.splitLayer.hidden) {
@@ -315,7 +336,7 @@ function flushLayout(force = false) {
         width: Math.round(b.width),
         height: Math.round(b.height)
       };
-      const finalRect = peeking ? clipRectLeft(raw, minX) : (raw.width > 0 && raw.height > 0 ? raw : null);
+      const finalRect = compact ? clipRectLeft(raw, minX) : (raw.width > 0 && raw.height > 0 ? raw : null);
       if (finalRect) {
         splitRects[pane.dataset.tabId] = finalRect;
       }
@@ -333,7 +354,7 @@ function flushLayout(force = false) {
         height: Math.round(b.height)
       };
       if (raw.width > 0 && raw.height > 0) {
-        glanceRect = peeking ? clipRectLeft(raw, minX) : raw;
+        glanceRect = compact ? clipRectLeft(raw, minX) : raw;
       }
     }
   }
@@ -482,6 +503,8 @@ function renderStaticIcons() {
   el.btnBack.appendChild(createIcon("back"));
   el.btnForward.appendChild(createIcon("forward"));
   el.btnReload.appendChild(createIcon("reload"));
+  el.btnBookmark.appendChild(createIcon("star"));
+  el.btnBookmarks.appendChild(createIcon("book"));
   el.btnSplit.appendChild(createIcon("splitRow"));
   el.btnCompact.appendChild(createIcon("sidebar"));
 }
@@ -889,7 +912,7 @@ function getOrUpdateTabRow(tab, isActive, inSplit, level) {
     if (tab.audible) {
       const audio = document.createElement("span");
       audio.className = "tab-audio";
-      audio.title = tab.muted ? "Muted" : "Playing audio";
+      audio.title = tab.muted ? "Muted: click to unmute" : "Playing audio: click to mute";
       audio.appendChild(createIcon(tab.muted ? "muted" : "volume"));
       indicatorsEl.appendChild(audio);
     }
@@ -1320,11 +1343,16 @@ function renderToolbar() {
     lastToolbarPlaceholder = display.isPlaceholder;
     el.urlBarBtn.classList.toggle("is-placeholder", display.isPlaceholder);
   }
-  const urlTitle = display.fullUrl || "Search or enter URL (Ctrl+L)";
+  const urlTitle = display.fullUrl || `Search or enter URL (${keyLabel("Ctrl+L")})`;
   if (urlTitle !== lastToolbarUrlTitle) {
     lastToolbarUrlTitle = urlTitle;
     el.urlBarBtn.title = urlTitle;
   }
+  const bookmarked = hasTab && (state.bookmarks || []).some((b) => b.url === tab.url);
+  el.btnBookmark.disabled = !hasTab;
+  el.btnBookmark.classList.toggle("active", bookmarked);
+  el.btnBookmark.setAttribute("aria-pressed", String(bookmarked));
+  el.btnBookmark.title = `${bookmarked ? "Remove bookmark" : "Bookmark this page"} (${keyLabel("Ctrl+D")})`;
   if (isCompact !== lastToolbarCompact) {
     lastToolbarCompact = isCompact;
     el.btnCompact.classList.toggle("active", isCompact);
@@ -1823,6 +1851,16 @@ function wireSidebarDelegation() {
       return;
     }
 
+    const audio = ev.target.closest(".tab-audio");
+    if (audio) {
+      const row = audio.closest(".tab-item[data-tab-id]");
+      if (row) {
+        ev.stopPropagation();
+        send({ cmd: "tab.mute", id: row.dataset.tabId });
+      }
+      return;
+    }
+
     const closeBtn = ev.target.closest(".tab-close");
     if (closeBtn) {
       const row = closeBtn.closest(".tab-item[data-tab-id]");
@@ -2294,6 +2332,22 @@ function wireEvents() {
 
   el.btnSettings.addEventListener("click", () => openSettings(state));
   el.btnMods.addEventListener("click", () => openMods(modsList));
+  el.btnBookmarks.addEventListener("click", () => {
+    const rect = el.btnBookmarks.getBoundingClientRect();
+    openMenu(
+      [
+        { label: "Bookmarks", icon: "book", action: () => openBookmarks() },
+        { label: "History", icon: "history", shortcut: IS_MAC ? "Ctrl+Y" : "Ctrl+H", action: () => openHistory() },
+        { label: "Downloads", icon: "download", shortcut: IS_MAC ? "Ctrl+Alt+L" : "Ctrl+J", action: () => openDownloads() }
+      ],
+      rect.left,
+      rect.top - 112,
+      el.btnBookmarks
+    );
+  });
+  el.btnBookmark.addEventListener("click", () => {
+    if (state?.activeTab) send({ cmd: "bookmark.toggle", tabId: state.activeTab });
+  });
   el.btnTaskmgr.addEventListener("click", () => {
     send({ cmd: "tab.new", url: "inertial://taskmanager" });
   });
@@ -2314,6 +2368,7 @@ function wireEvents() {
     openPalette(state, initial, { mode: "navigate" });
   });
 
+  el.btnCompact.title = `Compact mode (${keyLabel("Ctrl+Alt+C")})`;
   el.btnCompact.addEventListener("click", () => {
     send({ cmd: "compact.toggle" });
   });
@@ -2506,10 +2561,11 @@ function wireEvents() {
       return;
     }
 
-    if (!ev.ctrlKey) return;
+    const primary = IS_MAC ? ev.metaKey : ev.ctrlKey;
+    if (!primary && !(ev.ctrlKey && ev.key === "Tab")) return;
     const key = ev.key.toLowerCase();
 
-    if (!ev.altKey && ev.key === "Tab") {
+    if (ev.ctrlKey && !ev.altKey && ev.key === "Tab") {
       const tabs = workspaceTabs(state?.activeWorkspace);
       if (tabs.length) {
         ev.preventDefault();
@@ -2538,6 +2594,9 @@ function wireEvents() {
     } else if (!ev.altKey && !ev.shiftKey && key === "t") {
       ev.preventDefault();
       if (state) openPalette(state, "", { mode: "newtab" });
+    } else if (!ev.altKey && !ev.shiftKey && key === "d") {
+      ev.preventDefault();
+      if (state?.activeTab) send({ cmd: "bookmark.toggle", tabId: state.activeTab });
     } else if (!ev.altKey && !ev.shiftKey && key === "w") {
       const tag = document.activeElement?.tagName;
       const inEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(document.activeElement?.isContentEditable);
@@ -2561,20 +2620,98 @@ function wireEvents() {
   });
 }
 
+let findTabId = null;
+
+function findEls() {
+  return {
+    bar: document.getElementById("find-bar"),
+    input: document.getElementById("find-input"),
+    count: document.getElementById("find-count")
+  };
+}
+
+function runFind(next, forward = true) {
+  const { input, count } = findEls();
+  if (findTabId && findTabId !== state?.activeTab) send({ cmd: "tab.find", id: findTabId, text: "" });
+  findTabId = state?.activeTab || null;
+  if (!findTabId) return;
+  if (!input.value) count.textContent = "";
+  send({ cmd: "tab.find", id: findTabId, text: input.value, forward, next });
+}
+
+function openFind(data) {
+  const { bar, input } = findEls();
+  if (data?.next && !bar.hidden && input.value) {
+    runFind(true, data.forward !== false);
+    return;
+  }
+  bar.hidden = false;
+  input.focus();
+  input.select();
+  if (input.value) runFind(false);
+}
+
+function closeFind() {
+  const { bar, count } = findEls();
+  if (bar.hidden) return;
+  bar.hidden = true;
+  count.textContent = "";
+  if (findTabId) send({ cmd: "tab.find", id: findTabId, text: "" });
+  findTabId = null;
+}
+
+function initFind() {
+  const { input, count } = findEls();
+  document.getElementById("find-prev").appendChild(createIcon("chevronDown"));
+  document.getElementById("find-next").appendChild(createIcon("chevronDown"));
+  document.getElementById("find-close").appendChild(createIcon("close"));
+  input.addEventListener("input", () => runFind(false));
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      runFind(true, !ev.shiftKey);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeFind();
+    }
+  });
+  document.getElementById("find-prev").addEventListener("click", () => runFind(true, false));
+  document.getElementById("find-next").addEventListener("click", () => runFind(true, true));
+  document.getElementById("find-close").addEventListener("click", closeFind);
+  if (window.inertial && typeof window.inertial.on === "function") {
+    window.inertial.on("find", openFind);
+    window.inertial.on("findResult", (result) => {
+      if (!result || result.id !== findTabId || !input.value) return;
+      count.textContent = result.count ? `${result.active}/${result.count}` : "No matches";
+    });
+  }
+}
+
 function boot() {
   ensureThemeStyleEl();
   renderStaticIcons();
   initTabSections();
   initPanels(send, { splitWithNext: openSplitWithLayout });
+  initFind();
   wireEvents();
 
   if (window.inertial && typeof window.inertial.on === "function") {
     window.inertial.on("state", (nextState) => {
       state = nextState;
+      if (findTabId && state.activeTab !== findTabId) closeFind();
       render();
     });
     window.inertial.on("mods", (mods) => {
       applyMods(mods);
+    });
+    window.inertial.on("downloads", (downloads) => {
+      syncPanelsDownloads(downloads);
+      el.btnBookmarks.classList.toggle("active", (downloads || []).some((d) => d.state === "progress"));
+    });
+    window.inertial.on("openPanel", (data) => {
+      if (data?.panel === "history") openHistory();
+      else if (data?.panel === "downloads") openDownloads();
+      else if (data?.panel === "settings" && state) openSettings(state);
     });
     window.inertial.on("power", (power) => {
       lastPower = power || lastPower;

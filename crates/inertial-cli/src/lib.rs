@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -67,6 +67,13 @@ pub enum Command {
         interactive: bool,
     },
     Tabs,
+    Bookmarks,
+    History {
+        query: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+    Downloads,
     Open {
         url: String,
         #[arg(long)]
@@ -144,10 +151,12 @@ pub fn data_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("INERTIAL_HOME").filter(|home| !home.is_empty()) {
         return PathBuf::from(home);
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Inertial")
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support"));
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    base.unwrap_or_else(std::env::temp_dir).join("Inertial")
 }
 
 pub fn profile_key(data: &Path) -> io::Result<String> {
@@ -166,66 +175,36 @@ pub fn profile_key(data: &Path) -> io::Result<String> {
     Ok(format!("{hash:016x}"))
 }
 
-pub fn default_pipe_path() -> io::Result<String> {
-    Ok(format!(
-        r"\\.\pipe\inertial-agent-{}-{}",
-        current_user_sid()?,
-        profile_key(&data_dir())?
-    ))
-}
-
 #[cfg(windows)]
-pub fn current_user_sid() -> io::Result<String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    unsafe {
-        let mut token = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let result = (|| {
-            let mut size = 0;
-            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size);
-            if size == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
-            if GetTokenInformation(
-                token,
-                TokenUser,
-                buffer.as_mut_ptr().cast(),
-                size,
-                &mut size,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
-            let mut sid = std::ptr::null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut length = 0;
-            while *sid.add(length) != 0 {
-                length += 1;
-            }
-            let value = String::from_utf16_lossy(std::slice::from_raw_parts(sid, length));
-            LocalFree(sid.cast());
-            Ok(value)
-        })();
-        CloseHandle(token);
-        result
-    }
+mod windows;
+#[cfg(windows)]
+use self::windows::open_pipe;
+#[cfg(windows)]
+pub use self::windows::{current_user_sid, default_pipe_path, pipe_options, verify_pipe_server};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use self::macos::default_pipe_path;
+#[cfg(target_os = "macos")]
+use self::macos::open_pipe;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn default_pipe_path() -> io::Result<String> {
+    Err(unsupported())
 }
 
-#[cfg(not(windows))]
-pub fn current_user_sid() -> io::Result<String> {
-    Err(io::Error::new(
+#[cfg(not(any(windows, target_os = "macos")))]
+fn open_pipe(_pipe: &str) -> io::Result<fs::File> {
+    Err(unsupported())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn unsupported() -> io::Error {
+    io::Error::new(
         io::ErrorKind::Unsupported,
-        "Inertial requires Windows",
-    ))
+        "Inertial requires Windows or macOS",
+    )
 }
 
 impl Cli {
@@ -239,6 +218,12 @@ impl Cli {
                 json!({"maxChars":max_chars,"interactive":interactive}),
             ),
             Command::Tabs => ("tabs", json!({})),
+            Command::Bookmarks => ("bookmarks", json!({})),
+            Command::History { query, limit } => (
+                "history",
+                json!({"query":query.as_deref().unwrap_or(""),"limit":limit}),
+            ),
+            Command::Downloads => ("downloads", json!({})),
             Command::Open { url, new_window } => {
                 ("open", json!({"url":url,"newWindow":new_window}))
             }
@@ -368,101 +353,6 @@ fn exchange(pipe: &str, request: &protocol::Request) -> Result<protocol::Respons
     serde_json::from_str(&line).map_err(|error| format!("Invalid agent response: {error}"))
 }
 
-#[cfg(windows)]
-pub fn pipe_options() -> OpenOptions {
-    use std::os::windows::fs::OpenOptionsExt;
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .security_qos_flags(windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION);
-    options
-}
-
-#[cfg(windows)]
-fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::Security::{
-        GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
-    };
-    use windows_sys::Win32::System::Threading::OpenProcessToken;
-    unsafe {
-        let mut token = std::ptr::null_mut();
-        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
-            return None;
-        }
-        let mut len = 0u32;
-        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
-        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
-        CloseHandle(token);
-        if ok == 0 {
-            return None;
-        }
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let sid = user.User.Sid;
-        let sid_len = GetLengthSid(sid) as usize;
-        Some(std::slice::from_raw_parts(sid as *const u8, sid_len).to_vec())
-    }
-}
-
-#[cfg(windows)]
-pub fn verify_pipe_server(file: &fs::File) -> io::Result<u32> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    let denied = || {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "pipe server is not owned by the current user",
-        )
-    };
-    unsafe {
-        let mut pid = 0u32;
-        if GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) == 0 || pid == 0 {
-            return Err(denied());
-        }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return Err(denied());
-        }
-        let server = process_user_sid(process);
-        CloseHandle(process);
-        let me = process_user_sid(GetCurrentProcess());
-        match (server, me) {
-            (Some(server), Some(me)) if server == me => Ok(pid),
-            _ => Err(denied()),
-        }
-    }
-}
-
-fn open_pipe(pipe: &str) -> io::Result<fs::File> {
-    let file = open_pipe_unchecked(pipe)?;
-    #[cfg(windows)]
-    verify_pipe_server(&file)?;
-    Ok(file)
-}
-
-fn open_pipe_unchecked(pipe: &str) -> io::Result<fs::File> {
-    match pipe_options().open(pipe) {
-        Ok(file) => Ok(file),
-        #[cfg(windows)]
-        Err(error) if error.raw_os_error() == Some(231) => {
-            let pipe: Vec<u16> = pipe.encode_utf16().chain(Some(0)).collect();
-            if unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(pipe.as_ptr(), 5000) }
-                == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            pipe_options().open(String::from_utf16_lossy(&pipe[..pipe.len() - 1]))
-        }
-        Err(error) => Err(error),
-    }
-}
-
 fn field(value: &Value, key: &str) -> String {
     match value.get(key) {
         Some(Value::String(value)) => value.clone(),
@@ -483,6 +373,25 @@ fn render(cmd: &str, result: &Value) -> Result<String, String> {
                 .map(|tab| {
                     ["id", "workspace", "sleep", "title", "url"]
                         .map(|key| field(tab, key).replace(['\r', '\n'], " "))
+                        .join("  ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        "bookmarks" | "history" | "downloads" => {
+            let keys: &[&str] = match cmd {
+                "bookmarks" => &["title", "url"],
+                "history" => &["title", "url"],
+                _ => &["state", "name", "path"],
+            };
+            Ok(result
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(|row| {
+                    keys.iter()
+                        .map(|key| field(row, key).replace(['\r', '\n'], " "))
+                        .collect::<Vec<_>>()
                         .join("  ")
                 })
                 .collect::<Vec<_>>()

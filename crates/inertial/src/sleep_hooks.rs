@@ -56,6 +56,9 @@ pub trait SleepHost {
     fn model_mut(&mut self) -> &mut Model;
     fn set_hidden(&mut self, id: &str, hidden: bool) -> Result<(), String>;
     fn lifecycle(&mut self, id: &str, state: &str) -> Result<(), String>;
+    fn purge_memory(&mut self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn close_browser(&mut self, id: &str) -> Result<(), String>;
     fn create_browser(&mut self, id: &str) -> Result<(), String>;
 }
@@ -105,6 +108,7 @@ pub fn apply(host: &mut impl SleepHost, action: Action) -> Result<(), String> {
                 return Ok(());
             }
             host.set_hidden(&id, true)?;
+            let _ = host.purge_memory(&id);
             host.lifecycle(&id, "frozen")?;
         }
         SleepState::Discarded => host.close_browser(&id)?,
@@ -138,6 +142,7 @@ mod tests {
     enum Call {
         Hidden(String, bool),
         Lifecycle(String, String),
+        Purge(String),
         Close(String),
         Create(String),
     }
@@ -182,6 +187,10 @@ mod tests {
         }
         fn lifecycle(&mut self, id: &str, state: &str) -> Result<(), String> {
             self.calls.push(Call::Lifecycle(id.into(), state.into()));
+            Ok(())
+        }
+        fn purge_memory(&mut self, id: &str) -> Result<(), String> {
+            self.calls.push(Call::Purge(id.into()));
             Ok(())
         }
         fn close_browser(&mut self, id: &str) -> Result<(), String> {
@@ -231,6 +240,7 @@ mod tests {
             host.calls,
             vec![
                 Call::Hidden(id.clone(), true),
+                Call::Purge(id.clone()),
                 Call::Lifecycle(id.clone(), "frozen".into()),
                 Call::Lifecycle(id.clone(), "active".into()),
                 Call::Hidden(id, false),

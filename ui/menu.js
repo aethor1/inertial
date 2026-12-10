@@ -1,4 +1,5 @@
 import { createIcon } from "./icons.js";
+import { keyLabel } from "./platform.js";
 
 let activeMenu = null;
 let returnFocusEl = null;
@@ -192,7 +193,7 @@ function buildPanel(items, isSubmenu = false) {
       if (item.shortcut) {
         const sc = document.createElement("span");
         sc.className = "menu-item-shortcut";
-        sc.textContent = item.shortcut;
+        sc.textContent = keyLabel(item.shortcut);
         btn.appendChild(sc);
       }
       btn.addEventListener("pointerenter", clearSub);

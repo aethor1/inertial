@@ -1,0 +1,70 @@
+[spike    958 ms] context initialized
+[spike   1348 ms] ui on_after_created id=1 style=ALLOY
+[spike   1394 ms] ui got focus
+[spike   1434 ms] cef initialized
+[spike   1713 ms] ui got focus
+[spike   1861 ms] ui key down windows_key_code=83 modifiers=0
+[spike   2235 ms] config: window=ALLOY tabs=ALLOY host=child hold=true
+[spike   2251 ms] A on_after_created id=2 style=ALLOY
+[spike   2255 ms] A got focus
+[spike   2255 ms] create tab A at (260,40 340x300)
+[spike   2264 ms] B on_after_created id=3 style=ALLOY
+[spike   2267 ms] B got focus
+[spike   2268 ms] create tab B at (620,40 340x300)
+[spike   2594 ms] ui load end status=200
+[spike   2594 ms] A load end status=200
+[spike   2594 ms] B load end status=200
+[spike   5268 ms] ui actual runtime style: Some("ALLOY")
+[spike   5269 ms] A actual runtime style: Some("ALLOY")
+[spike   5269 ms] B actual runtime style: Some("ALLOY")
+[spike   5269 ms] A child bounds=(260,40 340x300) visible=1 drawn=1
+[spike   5269 ms] B child bounds=(620,40 340x300) visible=1 drawn=1
+[spike   5270 ms] NSApp windows: 1
+[spike   5275 ms] A after set_bounds(260,360 340x280): child bounds=(260,360 340x280) visible=1 drawn=1
+[spike   5285 ms] B after hide: child bounds=(620,40 340x300) visible=0 drawn=0
+[spike   5287 ms] B after show: child bounds=(620,40 340x300) visible=1 drawn=1
+[spike   6787 ms] closing B with close_browser(1)
+[spike   6787 ms] B do_close -> 1, detaching view
+[spike   6795 ms] B child view removed after do_close
+[spike   6805 ms] B on_before_close
+[spike   9289 ms] after closing B: window valid=1 B=missing
+[spike   9516 ms] C on_after_created id=4 style=ALLOY
+[spike   9569 ms] C got focus
+[spike   9570 ms] create tab C at (620,40 340x300)
+[spike   9785 ms] C load end status=200
+[spike  13574 ms] C actual runtime style: Some("ALLOY") child bounds=(620,40 340x300) visible=1 drawn=1
+[spike  13583 ms] main menu: 1 items ["spike(0)"]
+[spike  13583 ms] SCRIPTED CHECKS DONE, holding for interactive checks
+[spike  13628 ms] ui input value:[] page_focus=false active=BODY
+[spike  13629 ms] A input value:[] page_focus=false active=BODY
+[spike  13630 ms] C input value:[] page_focus=true active=BODY
+[spike  26203 ms] C got focus
+[spike  27099 ms] C input value:[] page_focus=false active=BODY
+[spike  28541 ms] C got focus
+[spike  28656 ms] C input value:[] page_focus=true active=BODY
+[spike  31660 ms] C input value:[] page_focus=false active=BODY
+[spike 104305 ms] C got focus
+[spike 104676 ms] C input value:[] page_focus=true active=BODY
+[spike 105388 ms] A got focus
+[spike 105694 ms] A key down windows_key_code=72 modifiers=0
+[spike 105735 ms] A key down windows_key_code=69 modifiers=0
+[spike 105803 ms] A key down windows_key_code=76 modifiers=0
+[spike 105828 ms] A key down windows_key_code=76 modifiers=0
+[spike 105878 ms] A key down windows_key_code=79 modifiers=0
+[spike 105900 ms] A key down windows_key_code=91 modifiers=1152
+[spike 105923 ms] A key down windows_key_code=65 modifiers=128
+[spike 105953 ms] A key down windows_key_code=91 modifiers=1152
+[spike 105970 ms] A key down windows_key_code=67 modifiers=128
+[spike 106167 ms] C input value:[] page_focus=false active=BODY
+[spike 106167 ms] A input value:[hello] page_focus=true active=INPUT
+[spike 106217 ms] ui got focus
+[spike 106261 ms] ui key down windows_key_code=91 modifiers=1152
+[spike 106278 ms] ui key down windows_key_code=86 modifiers=128
+[spike 106487 ms] C got focus
+[spike 106535 ms] C key down windows_key_code=79 modifiers=0
+[spike 106603 ms] C key down windows_key_code=75 modifiers=0
+[spike 107466 ms] C key down windows_key_code=17 modifiers=1028
+[spike 107668 ms] A input value:[hello] page_focus=false active=INPUT
+[spike 107668 ms] ui input value:[] page_focus=false active=INPUT
+[spike 107668 ms] C input value:[ok] page_focus=true active=INPUT
+[spike 127178 ms] C input value:[ok] page_focus=false active=INPUT
