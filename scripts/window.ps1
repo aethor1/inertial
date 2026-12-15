@@ -60,7 +60,7 @@ try {
         $null = [W.U]::SetForegroundWindow($script:hwnd)
         $r = New-Object W.U+RECT
         $null = [W.U]::GetWindowRect($script:hwnd, [ref]$r)
-        $x = [int](($r.Left + $r.Right) / 2); $y = $r.Top + 12
+        $x = [int](($r.Left + $r.Right) / 2); $y = $r.Top + 7
         $hit = [W.U]::SendMessage($script:hwnd, 0x0084, [IntPtr]::Zero, [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF)))
         $null = [W.U]::SetCursorPos($x, $y)
         Start-Sleep -Milliseconds 200
